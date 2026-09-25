@@ -45,7 +45,7 @@ never created**.
 | Presale | 610,000,000 | 87.14 % | Mint-as-sold, per purchase |
 | Team | 52,000,000 | 7.43 % | At deployment → `TeamVesting` |
 | DEX liquidity | 28,000,000 | 4.00 % | At deployment → `LiquidityLock` |
-| Community | 10,000,000 | 1.43 % | At deployment → community wallet |
+| Ecosystem Reserve | 10,000,000 | 1.43 % | At deployment → community wallet |
 
 ---
 
