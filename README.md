@@ -45,7 +45,12 @@ never created**.
 | Presale | 610,000,000 | 87.14 % | Mint-as-sold, per purchase |
 | Team | 52,000,000 | 7.43 % | At deployment → `TeamVesting` |
 | DEX liquidity | 28,000,000 | 4.00 % | At deployment → `LiquidityLock` |
-| Ecosystem Reserve | 10,000,000 | 1.43 % | At deployment → community wallet |
+| Ecosystem Reserve | 10,000,000 | 1.43 % | At deployment → project safe |
+
+The Ecosystem allocation is the one tranche that is **not** held by a vesting or lock
+contract — it is minted straight to the project Safe at deployment and is transferable from
+that moment. It is therefore governed by the Safe's M-of-N threshold rather than by
+on-chain vesting, and every movement of it is a Safe transaction.
 
 ---
 
@@ -190,6 +195,10 @@ early-unlock path and no upgrade proxy.
   accepts, so control can never be handed to an unusable address. Neither contract exposes
   a path to move funds that have not vested.
 - **Custom errors** throughout instead of revert strings.
+- **Community allocation is unlocked by design.** 10,000,000 GCORE (1.43 %) is minted to the
+  project Safe at deployment with no vesting contract behind it. It is protected by the
+  Safe's signing threshold, not by code — stated here explicitly rather than left for a
+  reviewer to discover.
 
 ### Roles
 
