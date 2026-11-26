@@ -195,9 +195,9 @@ early-unlock path and no upgrade proxy.
   accepts, so control can never be handed to an unusable address. Neither contract exposes
   a path to move funds that have not vested.
 - **Custom errors** throughout instead of revert strings.
-- **Community allocation is unlocked by design.** 10,000,000 GCORE (1.43 %) is minted to the
-  project Safe at deployment with no vesting contract behind it. It is protected by the
-  Safe's signing threshold, not by code — stated here explicitly rather than left for a
+- **Ecosystem reserve allocation is unlocked by design.** 10,000,000 GCORE (1.43 %) is minted to the
+  project safe at deployment with no vesting contract behind it. It is protected by the
+  safe's signing threshold, not by code — stated here explicitly rather than left for a
   reviewer to discover.
 
 ### Roles
