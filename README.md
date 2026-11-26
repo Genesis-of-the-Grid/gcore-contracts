@@ -45,9 +45,9 @@ never created**.
 | Presale | 610,000,000 | 87.14 % | Mint-as-sold, per purchase |
 | Team | 52,000,000 | 7.43 % | At deployment → `TeamVesting` |
 | DEX liquidity | 28,000,000 | 4.00 % | At deployment → `LiquidityLock` |
-| Ecosystem Reserve | 10,000,000 | 1.43 % | At deployment → project safe |
+| Ecosystem reserve | 10,000,000 | 1.43 % | At deployment → project safe |
 
-The Ecosystem allocation is the one tranche that is **not** held by a vesting or lock
+The ecosystem allocation is the one tranche that is **not** held by a vesting or lock
 contract — it is minted straight to the project Safe at deployment and is transferable from
 that moment. It is therefore governed by the Safe's M-of-N threshold rather than by
 on-chain vesting, and every movement of it is a Safe transaction.
