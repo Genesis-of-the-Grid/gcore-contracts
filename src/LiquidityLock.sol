@@ -7,18 +7,19 @@ import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 interface IPancakeRouter {
-    function addLiquidity(
-        address tokenA, address tokenB,
-        uint256 amountADesired, uint256 amountBDesired,
-        uint256 amountAMin, uint256 amountBMin,
-        address to, uint256 deadline
-    ) external returns (uint256 amountA, uint256 amountB, uint256 liquidity);
-
-    function factory() external pure returns (address);
+    function factory() external view returns (address);
 }
 
 interface IPancakeFactory {
     function getPair(address tokenA, address tokenB) external view returns (address pair);
+    function createPair(address tokenA, address tokenB) external returns (address pair);
+}
+
+interface IPancakePair {
+    function token0() external view returns (address);
+    function totalSupply() external view returns (uint256);
+    function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
+    function mint(address to) external returns (uint256 liquidity);
 }
 
 interface IBurnableGCORE {
@@ -43,6 +44,17 @@ interface IBurnableGCORE {
  *   3. Admin calls addLiquidityToPancakeSwap() → LP tokens received
  *   4. LP tokens locked for 24 months
  *   5. After lock: admin can withdraw LP tokens
+ *
+ *  Pair handling: anyone can create the GCORE/USDT pair on the factory before
+ *  the project does, and anyone can send tokens to it and call sync(). The
+ *  router would then price our deposit from those reserves and revert (or leave
+ *  tokens behind). This contract therefore skips the router: it sends both
+ *  tokens straight to the pair and calls pair.mint(). As long as nobody holds
+ *  LP tokens of the pair, mint() prices the deposit by the amounts sent, so the
+ *  pool opens at the configured price; tokens someone sent to the pair before
+ *  become part of the pool, which this contract then owns. Only if the pair
+ *  already has LP holders does its price apply, and then it must be within
+ *  `slippageBps` of the target price.
  */
 contract LiquidityLock is AccessControl, ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -83,6 +95,7 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
     error StillLocked();
     error NoLPTokens();
     error NotConfigured();
+    error PoolPriceOutOfRange();
 
     // ─── Events ─────────────────────────────────────────────────────────────
     event TokenSet(address gcore);
@@ -145,7 +158,11 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
     ///         Planned about 1 week after finalize() (not enforced on-chain).
     ///         Amounts are fixed by configureLiquidity(); the USDT balance must
     ///         cover usdtForLiquidity (see usdtShortfall()).
-    /// @param slippageBps  Slippage tolerance in basis points (e.g. 100 = 1%)
+    ///         Deposits directly into the pair (no router), see the contract notes.
+    /// @param slippageBps  Only used if the pair already has LP holders: maximum
+    ///         deviation of its price from the target price, in basis points
+    ///         (e.g. 100 = 1%). A pair without LP holders is filled at the
+    ///         configured amounts, whatever it holds.
     function addLiquidityToPancakeSwap(uint256 slippageBps)
         external onlyRole(ADMIN_ROLE) nonReentrant
     {
@@ -158,34 +175,45 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
         if (gcore.balanceOf(address(this)) < gcoreAmount) revert InsufficientGCORE();
         if (usdt.balanceOf(address(this))  < usdtAmount)  revert InsufficientUSDT();
 
-        uint256 minGcore = gcoreAmount - (gcoreAmount * slippageBps) / 10_000;
-        uint256 minUSDT  = usdtAmount  - (usdtAmount  * slippageBps) / 10_000;
+        IPancakeFactory factory = IPancakeFactory(pancakeRouter.factory());
+        address pair = factory.getPair(address(gcore), address(usdt));
+        if (pair == address(0)) pair = factory.createPair(address(gcore), address(usdt));
 
-        gcore.forceApprove(address(pancakeRouter), gcoreAmount);
-        usdt.forceApprove(address(pancakeRouter), usdtAmount);
+        if (IPancakePair(pair).totalSupply() > 0) {
+            _checkPoolPrice(pair, gcoreAmount, usdtAmount, slippageBps);
+        }
 
-        (, , uint256 lpAmount) = pancakeRouter.addLiquidity(
-            address(gcore),
-            address(usdt),
-            gcoreAmount,
-            usdtAmount,
-            minGcore,
-            minUSDT,
-            address(this),
-            block.timestamp + 15 minutes
-        );
-        if (lpAmount == 0) revert NoLPReceived();
-
-        // Identify and store LP token contract
-        address factory = pancakeRouter.factory();
-        address lpAddr  = IPancakeFactory(factory).getPair(address(gcore), address(usdt));
-        lpToken = IERC20(lpAddr);
-
+        lpToken        = IERC20(pair);
         liquidityAdded = true;
         lockStartTime  = block.timestamp;
         lockEndTime    = block.timestamp + LOCK_DURATION;
 
+        // Send both sides and mint in the same transaction: nothing can happen
+        // in between, so the pair cannot be re-priced after the check above.
+        gcore.safeTransfer(pair, gcoreAmount);
+        usdt.safeTransfer(pair, usdtAmount);
+        uint256 lpAmount = IPancakePair(pair).mint(address(this));
+        if (lpAmount == 0) revert NoLPReceived();
+
         emit LiquidityAdded(gcoreAmount, usdtAmount, lpAmount);
+    }
+
+    /// @dev Pool price (USDT per GCORE from the reserves) must be within
+    ///      slippageBps of the target price usdtAmount / gcoreAmount.
+    ///      Compared cross-multiplied: reserveUsdt * gcoreAmount vs reserveGcore * usdtAmount.
+    function _checkPoolPrice(address pair, uint256 gcoreAmount, uint256 usdtAmount, uint256 slippageBps)
+        internal view
+    {
+        (uint112 r0, uint112 r1, ) = IPancakePair(pair).getReserves();
+        (uint256 rGcore, uint256 rUsdt) = IPancakePair(pair).token0() == address(gcore)
+            ? (uint256(r0), uint256(r1))
+            : (uint256(r1), uint256(r0));
+        if (rGcore == 0 || rUsdt == 0) revert PoolPriceOutOfRange();
+
+        uint256 poolSide   = rUsdt  * gcoreAmount;
+        uint256 targetSide = rGcore * usdtAmount;
+        uint256 diff = poolSide > targetSide ? poolSide - targetSide : targetSide - poolSide;
+        if (diff * 10_000 > targetSide * slippageBps) revert PoolPriceOutOfRange();
     }
 
     // ─── Withdraw LP tokens after 24-month lock ─────────────────────────────
