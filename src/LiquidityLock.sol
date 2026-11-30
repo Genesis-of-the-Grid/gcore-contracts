@@ -21,19 +21,25 @@ interface IPancakeFactory {
     function getPair(address tokenA, address tokenB) external view returns (address pair);
 }
 
+interface IBurnableGCORE {
+    function burn(uint256 amount) external;
+}
+
 /**
  * @title LiquidityLock
  * @notice DEX Liquidity Time-Lock for PancakeSwap launch.
  *
- *  Holdings: 28'000'000 GCORE + USD 2'800'000 USDT
+ *  Holdings: 4% of the minted GCORE supply + the matching USDT at USD 0.10
+ *            (max. 28'000'000 GCORE + USD 2'800'000 USDT at 700M supply)
  *  Lock: 24 months (immutable, enforced by the contract)
  *  DEX: PancakeSwap V2 (BNB Chain)
- *  DEX launch: November 2027 (max. 1 week after presale end)
+ *  DEX launch: planned about 1 week after finalize() (target, not enforced on-chain)
  *  DEX launch price: USD 0.10 per GCORE
  *
  *  Flow:
- *   1. GCORE minted here at deployment (28M)
- *   2. USDT transferred from PresaleContract at finalize (2.8M)
+ *   1. GCORE minted here at deployment (28M = upper bound)
+ *   2. PresaleContract.finalize() (success) sends the USDT and calls
+ *      configureLiquidity(): pool amounts are fixed, unused GCORE is burned
  *   3. Admin calls addLiquidityToPancakeSwap() → LP tokens received
  *   4. LP tokens locked for 24 months
  *   5. After lock: admin can withdraw LP tokens
@@ -41,7 +47,8 @@ interface IPancakeFactory {
 contract LiquidityLock is AccessControl, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
+    bytes32 public constant ADMIN_ROLE   = keccak256("ADMIN_ROLE");
+    bytes32 public constant PRESALE_ROLE = keccak256("PRESALE_ROLE"); // PresaleContract
 
     IERC20          public gcore;
     IERC20          public immutable usdt;
@@ -54,6 +61,11 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
     uint256 public lockStartTime;
     uint256 public lockEndTime;
     bool    public liquidityAdded;
+
+    // ─── Pool amounts (set once by PresaleContract at finalize) ─────────────
+    bool    public liquidityConfigured;
+    uint256 public gcoreForLiquidity;
+    uint256 public usdtForLiquidity;
 
     IERC20  public lpToken;
 
@@ -70,10 +82,12 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
     error LiquidityNotAdded();
     error StillLocked();
     error NoLPTokens();
+    error NotConfigured();
 
     // ─── Events ─────────────────────────────────────────────────────────────
     event TokenSet(address gcore);
     event USDTReceived(uint256 amount);
+    event LiquidityConfigured(uint256 gcoreAmount, uint256 usdtAmount, uint256 gcoreBurned);
     event LiquidityAdded(uint256 gcoreAmount, uint256 usdtAmount, uint256 lpAmount);
     event LiquidityWithdrawn(address recipient, uint256 lpAmount);
 
@@ -101,23 +115,48 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
         emit TokenSet(_gcore);
     }
 
+    // ─── Configure pool amounts (PresaleContract, at finalize) ──────────────
+    /// @notice Fixes the pool amounts and burns the GCORE that is not needed.
+    ///         Called once by PresaleContract on a successful finalize.
+    /// @param gcoreAmount  GCORE for the pool (4% of minted supply, ≤ balance)
+    /// @param usdtAmount   USDT for the pool (gcoreAmount x USD 0.10)
+    function configureLiquidity(uint256 gcoreAmount, uint256 usdtAmount)
+        external onlyRole(PRESALE_ROLE) nonReentrant
+    {
+        if (liquidityConfigured) revert AlreadySet();
+        if (!tokenSet)           revert TokenNotSet();
+        if (gcoreAmount == 0 || usdtAmount == 0) revert ZeroAmounts();
+
+        uint256 bal = gcore.balanceOf(address(this));
+        if (bal < gcoreAmount) revert InsufficientGCORE();
+
+        liquidityConfigured = true;
+        gcoreForLiquidity   = gcoreAmount;
+        usdtForLiquidity    = usdtAmount;
+
+        uint256 excess = bal - gcoreAmount;
+        if (excess > 0) IBurnableGCORE(address(gcore)).burn(excess);
+
+        emit LiquidityConfigured(gcoreAmount, usdtAmount, excess);
+    }
+
     // ─── Add liquidity to PancakeSwap ───────────────────────────────────────
     /// @notice Admin calls this to add liquidity and lock LP tokens.
-    ///         Must be called within 1 week of presale end (Nov 2027).
-    /// @param gcoreAmount  GCORE to add (≤ balance, typically 28M)
-    /// @param usdtAmount   USDT to add (≤ balance, typically 2.8M)
+    ///         Planned about 1 week after finalize() (not enforced on-chain).
+    ///         Amounts are fixed by configureLiquidity(); the USDT balance must
+    ///         cover usdtForLiquidity (see usdtShortfall()).
     /// @param slippageBps  Slippage tolerance in basis points (e.g. 100 = 1%)
-    function addLiquidityToPancakeSwap(
-        uint256 gcoreAmount,
-        uint256 usdtAmount,
-        uint256 slippageBps
-    ) external onlyRole(ADMIN_ROLE) nonReentrant {
-        if (liquidityAdded)  revert LiquidityAlreadyAdded();
-        if (!tokenSet)       revert TokenNotSet();
-        if (gcoreAmount == 0 || usdtAmount == 0) revert ZeroAmounts();
+    function addLiquidityToPancakeSwap(uint256 slippageBps)
+        external onlyRole(ADMIN_ROLE) nonReentrant
+    {
+        if (liquidityAdded)       revert LiquidityAlreadyAdded();
+        if (!liquidityConfigured) revert NotConfigured();
+        if (slippageBps > 500)    revert SlippageTooHigh();
+
+        uint256 gcoreAmount = gcoreForLiquidity;
+        uint256 usdtAmount  = usdtForLiquidity;
         if (gcore.balanceOf(address(this)) < gcoreAmount) revert InsufficientGCORE();
         if (usdt.balanceOf(address(this))  < usdtAmount)  revert InsufficientUSDT();
-        if (slippageBps > 500) revert SlippageTooHigh();
 
         uint256 minGcore = gcoreAmount - (gcoreAmount * slippageBps) / 10_000;
         uint256 minUSDT  = usdtAmount  - (usdtAmount  * slippageBps) / 10_000;
@@ -166,6 +205,12 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
     function remainingLockTime() external view returns (uint256) {
         if (!liquidityAdded || block.timestamp >= lockEndTime) return 0;
         return lockEndTime - block.timestamp;
+    }
+
+    /// @notice USDT still missing for the configured pool (e.g. presale paid mostly in BNB).
+    function usdtShortfall() external view returns (uint256) {
+        uint256 bal = usdt.balanceOf(address(this));
+        return bal >= usdtForLiquidity ? 0 : usdtForLiquidity - bal;
     }
 
     function gcoreBalance()  external view returns (uint256) { return gcore.balanceOf(address(this)); }
