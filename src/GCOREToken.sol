@@ -14,7 +14,7 @@ import "@openzeppelin/contracts/utils/Pausable.sol";
  *         Fixed allocations are minted at deployment to respective contracts.
  *
  * Deployment order:
- *   1. Deploy LiquidityLock, TeamVesting, CommunityWallet first
+ *   1. Deploy LiquidityLock and TeamVesting first (the community wallet is the project Safe)
  *   2. Deploy GCOREToken (mints fixed allocations in constructor)
  *   3. Call setPresaleContract(presaleAddress) — one-time, grants MINTER_ROLE
  */
