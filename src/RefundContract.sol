@@ -24,7 +24,8 @@ interface IPresaleData {
  * @notice Investor-initiated refund on Softcap failure.
  *
  *  Triggered by: Softcap not reached by 31.10.2027.
- *  Claim window: 180 days from presale end (01.11.2027 – 29.04.2028).
+ *  Claim window: 180 days from enableRefund(), i.e. from finalize() on the
+ *  failure path (finalize on 01.11.2027 → window until 29.04.2028).
  *  Pull-pattern: investor initiates claimRefund() — no automatic refund.
  *  Gas fees: paid by investor.
  *  Refund in original payment currency (BNB + USDT proportional).
