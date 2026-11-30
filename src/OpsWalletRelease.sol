@@ -20,7 +20,8 @@ import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
  *   2. KYC/KYB provider runtime costs during presale
  *   3. External smart contract audit
  *
- *  Remaining funds: locked until the custody-bank transfer is complete.
+ *  All other raised funds stay in PresaleContract until withdrawToCustody()
+ *  (only after a successful finalize) moves them to the custody-bank account.
  *  No extension, no second release — even at Hardcap.
  *
  * @dev Owner is the project Safe. The M-of-N approval lives in the Safe, so this
