@@ -183,7 +183,15 @@ Throughout both schedules, **1 month = exactly 30 days**.
 finalization `PresaleContract` calls `configureLiquidity()`: the pool is set to 4 % of the
 minted supply, the matching USDT is forwarded, and the unused GCORE is burned. The admin then
 seeds the PancakeSwap V2 GCORE/USDT pair at a launch price of **USD 0.10** — the amounts are
-fixed on-chain, the admin only chooses the slippage tolerance (max. 5 %). If buyers paid
+fixed on-chain and cannot be chosen by the admin.
+
+The deposit goes straight into the pair (`transfer` both tokens, then `pair.mint()`), not
+through the router. Anyone can create the pair first or send tokens to it and call `sync()`;
+through the router that could block the launch or leave USDT stranded in the lock. With a
+direct mint, a pair without LP holders is filled at the configured amounts, and anything sent
+to it beforehand becomes part of the pool, which the lock then owns. Only if the pair already
+has LP holders does its price apply, and it must be within the admin's tolerance of
+USD 0.10 (max. 5 %), otherwise the call reverts with `PoolPriceOutOfRange`. If buyers paid
 mostly in BNB, `usdtShortfall()` reports the missing USDT and liquidity cannot be added until
 it is topped up. The LP tokens are locked for **24 months** (`LOCK_DURATION = 730 days`).
 `withdrawLP()` reverts with `StillLocked` until the timestamp passes — there is no admin
