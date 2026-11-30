@@ -9,6 +9,7 @@ import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 interface IGCOREToken {
     function mint(address to, uint256 amount) external;
+    function totalSupply() external view returns (uint256);
 }
 
 interface IVestingContract {
@@ -16,6 +17,12 @@ interface IVestingContract {
     function setFundingLevel(uint256 totalRaisedUSD) external;
     function markPresaleFailed() external;
     function setTGE(uint256 tgeTimestamp) external;
+    function totalSeedImported() external view returns (uint256);
+    function seedImportComplete() external view returns (bool);
+}
+
+interface ILiquidityLock {
+    function configureLiquidity(uint256 gcoreAmount, uint256 usdtAmount) external;
 }
 
 interface IRefundContract {
@@ -45,11 +52,18 @@ interface AggregatorV3Interface {
  *   III Architects Arise   $0.06  01.03–31.03.2027  50M  Rush×1.20
  *   IV  Founders Assemble  $0.07  01.04–30.04.2027 125M  Rush×1.20
  *   V   The Last Bastion   $0.08  01.05–31.05.2027 125M  Rush×1.25
- *   VI  The Last Gate      $0.09  01.06–31.10.2027 210M  Rush×1.15 (alternating)
+ *   VI  The Last Gate      $0.09  01.06–31.10.2027 200M  Rush×1.15 (alternating)
  *
- *  Rush: last 7 days per phase (Phase VI: last 11 days, admin-toggled).
+ *  Rush: last 7 days per phase (Phase VI: last 11 days, operator-toggled).
  *  Rush multiplier applies to TOKEN QUANTITY, not price.
- *  Softcap: USD 12'115'000  |  Presale end: 31.10.2027
+ *  Softcap: USD 10'000'000  |  Presale end: 31.10.2027
+ *
+ *  Supply: 90M fixed at deploy + 600M phase pools + up to 10M Early Bird
+ *  (minted at finalize from the imported seed allocations) = 700M max.
+ *
+ *  DEX liquidity: 4% of the minted total supply, fixed at finalize.
+ *  The LiquidityLock holds 28M GCORE (= 4% of 700M) as the upper bound and
+ *  burns whatever is not needed. USDT side = GCORE side x USD 0.10.
  */
 contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -80,6 +94,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     error InvalidOraclePrice();
     error StaleOraclePrice();
     error StaleOracleRound();
+    error SeedImportIncomplete();
 
     // ─── External contracts ─────────────────────────────────────────────────
     IGCOREToken       public immutable gcore;
@@ -90,10 +105,14 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     AggregatorV3Interface public immutable bnbPriceFeed; // Chainlink BNB/USD
 
     // ─── Constants ──────────────────────────────────────────────────────────
-    uint256 public constant SOFTCAP_USD      = 12_115_000 * 1e18; // USD 12.115M (18 dec)
+    uint256 public constant SOFTCAP_USD      = 10_000_000 * 1e18; // USD 10M (18 dec)
     uint256 public constant OPS_RELEASE_USDT = 550_000 * 1e18;    // USD 550k
-    uint256 public constant DEX_LIQUIDITY_USDT = 2_800_000 * 1e18; // USD 2.8M
     uint256 public constant CHAINLINK_STALENESS = 3600;            // 1 hour max age
+
+    // DEX liquidity: 4% of the minted total supply (incl. the pool itself).
+    uint256 public constant DEX_LIQUIDITY_BPS     = 400;                 // 4.00%
+    uint256 public constant DEX_LIQUIDITY_MAX     = 28_000_000 * 1e18;   // minted to LiquidityLock at deploy
+    uint256 public constant DEX_LISTING_PRICE_USD = 0.10 ether;          // USD per GCORE, 18 dec
 
     // ─── Phase definitions ──────────────────────────────────────────────────
     struct Phase {
@@ -132,6 +151,8 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     bool    public presaleSuccess;
     bool    public softcapTriggered;
     uint256 public tgeTimestamp;
+    uint256 public dexLiquidityGcore; // Set at finalize (success)
+    uint256 public dexLiquidityUsdt;  // Set at finalize (success)
 
     // ─── Events ─────────────────────────────────────────────────────────────
     event TokensPurchased(
@@ -148,6 +169,8 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     event RushToggled(bool active);
     event PhaseExhausted(uint8 indexed phaseIdx, address indexed closer, bool wasSweep);
     event ContractsLinked(address vesting, address refund, address ops);
+    event SeedAllocationsMinted(uint256 gcoreAmount);
+    event DexLiquidityConfigured(uint256 gcoreAmount, uint256 usdtAmount, uint256 usdtSent);
 
     // ─── Constructor ────────────────────────────────────────────────────────
     constructor(
@@ -277,7 +300,8 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     // ─── Finalize ───────────────────────────────────────────────────────────
-    /// @notice Sets the TGE date (only relevant on presale success). Call before finalize().
+    /// @notice Optional TGE date, set before finalize(). finalize() keeps it only if it is
+    ///         earlier than the default (finalize + 30 days) and still in the future.
     function setTGETimestamp(uint256 ts) external onlyRole(ADMIN_ROLE) {
         if (finalized) revert AlreadyFinalized();
         tgeTimestamp = ts;
@@ -345,6 +369,18 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
 
     function investorCount() external view returns (uint256) {
         return investorList.length;
+    }
+
+    /// @notice DEX liquidity (GCORE + USDT) as it would be set if the presale
+    ///         finalized successfully right now. After finalize: the fixed values.
+    ///         Before finalize, imported Early-Bird allocations are counted even
+    ///         though they are only minted at finalize.
+    function previewDexLiquidity() external view returns (uint256 gcoreAmount, uint256 usdtAmount) {
+        if (finalized) return (dexLiquidityGcore, dexLiquidityUsdt);
+        uint256 seedPending = address(vestingContract) == address(0)
+            ? 0
+            : vestingContract.totalSeedImported();
+        return _dexLiquidity(gcore.totalSupply() + seedPending);
     }
 
     // ─── Admin: trigger softcap release (mid-presale) ───────────────────────
@@ -459,17 +495,48 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     function _distributeOnSuccess(uint256 _tgeTimestamp) internal {
+        // 1. Early Bird: every seed allocation must be imported, then backed by
+        //    minted GCORE. importFromSeed() is locked once vesting is active, so
+        //    an incomplete import here would leave seed buyers without tokens.
+        if (!vestingContract.seedImportComplete()) revert SeedImportIncomplete();
+        uint256 seedTotal = vestingContract.totalSeedImported();
+        if (seedTotal > 0) {
+            gcore.mint(address(vestingContract), seedTotal);
+            emit SeedAllocationsMinted(seedTotal);
+        }
+
         vestingContract.setTGE(_tgeTimestamp);
 
         if (!softcapTriggered) {
             _executeSoftcapRelease();
         }
 
-        uint256 usdtBal = usdt.balanceOf(address(this));
+        // 2. DEX liquidity: 4% of the now final minted supply.
+        (uint256 liqGcore, uint256 liqUsdt) = _dexLiquidity(gcore.totalSupply());
+        dexLiquidityGcore = liqGcore;
+        dexLiquidityUsdt  = liqUsdt;
 
-        if (usdtBal >= DEX_LIQUIDITY_USDT) {
-            usdt.safeTransfer(liquidityLock, DEX_LIQUIDITY_USDT);
-        }
+        // If buyers paid mostly in BNB, the USDT balance can be short. Send what
+        // is there; the LiquidityLock reports the shortfall (usdtShortfall()) and
+        // only adds liquidity once it holds the full target amount.
+        uint256 usdtBal = usdt.balanceOf(address(this));
+        uint256 usdtSent = usdtBal < liqUsdt ? usdtBal : liqUsdt;
+        if (usdtSent > 0) usdt.safeTransfer(liquidityLock, usdtSent);
+
+        ILiquidityLock(liquidityLock).configureLiquidity(liqGcore, liqUsdt);
+        emit DexLiquidityConfigured(liqGcore, liqUsdt, usdtSent);
+    }
+
+    /// @dev Pool = 4% of the minted total supply, the pool itself included:
+    ///      pool = (supply - 28M) x 4 / 96. At 700M supply this is exactly 28M.
+    ///      `supplyInclMaxPool` must contain the full 28M minted to the lock.
+    function _dexLiquidity(uint256 supplyInclMaxPool)
+        internal pure returns (uint256 gcoreAmount, uint256 usdtAmount)
+    {
+        uint256 supplyExclPool = supplyInclMaxPool - DEX_LIQUIDITY_MAX;
+        gcoreAmount = (supplyExclPool * DEX_LIQUIDITY_BPS) / (10_000 - DEX_LIQUIDITY_BPS);
+        if (gcoreAmount > DEX_LIQUIDITY_MAX) gcoreAmount = DEX_LIQUIDITY_MAX;
+        usdtAmount = (gcoreAmount * DEX_LISTING_PRICE_USD) / 1e18;
     }
 
     function _transferToRefund() internal {
@@ -516,7 +583,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
             tokensSold:     0,
             minTicketUSD:   100 * 1e18,          // $100
             rushMultiplier: 1.50 ether,          // ×1.50
-            rushStartTime:  1800748800,          // 24.01.2027
+            rushStartTime:  1800835200,          // 25.01.2027 (last 7 days)
             rushAlternating:false
         });
 
@@ -529,7 +596,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
             tokensSold:     0,
             minTicketUSD:   100 * 1e18,          // $100
             rushMultiplier: 1.25 ether,          // ×1.25
-            rushStartTime:  1803168000,          // 21.02.2027
+            rushStartTime:  1803254400,          // 22.02.2027 (last 7 days)
             rushAlternating:false
         });
 
@@ -542,7 +609,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
             tokensSold:     0,
             minTicketUSD:   100 * 1e18,          // $100
             rushMultiplier: 1.20 ether,          // ×1.20
-            rushStartTime:  1805846400,          // 24.03.2027
+            rushStartTime:  1805932800,          // 25.03.2027 (last 7 days)
             rushAlternating:false
         });
 
@@ -555,7 +622,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
             tokensSold:     0,
             minTicketUSD:   100 * 1e18,          // $100
             rushMultiplier: 1.20 ether,          // ×1.20
-            rushStartTime:  1808438400,          // 23.04.2027
+            rushStartTime:  1808524800,          // 24.04.2027 (last 7 days)
             rushAlternating:false
         });
 
@@ -568,7 +635,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
             tokensSold:     0,
             minTicketUSD:   100 * 1e18,          // $100
             rushMultiplier: 1.25 ether,          // ×1.25
-            rushStartTime:  1811116800,          // 24.05.2027
+            rushStartTime:  1811203200,          // 25.05.2027 (last 7 days)
             rushAlternating:false
         });
 
@@ -577,7 +644,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
             startTime:      1811808000,          // 01.06.2027
             endTime:        1825027199,          // 31.10.2027 23:59:59
             pricePerGcore:  0.09 ether,          // $0.09
-            tokenPool:      210_000_000 * 1e18,
+            tokenPool:      200_000_000 * 1e18,  // 210M - 10M Early Bird (26.11.2026)
             tokensSold:     0,
             minTicketUSD:   100 * 1e18,          // $100
             rushMultiplier: 1.15 ether,          // ×1.15
