@@ -15,6 +15,8 @@ interface ISeedContract {
     function investorCount() external view returns (uint256);
     function getInvestors(uint256 offset, uint256 limit) external view returns (address[] memory);
     function allocation(address investor) external view returns (uint256);
+    function totalSold() external view returns (uint256);
+    function saleActive() external view returns (bool);
 }
 
 /**
@@ -22,19 +24,21 @@ interface ISeedContract {
  * @notice Dynamic vesting for presale investors.
  *
  *  All investors receive the SAME vesting tier, regardless of purchase phase.
- *  Tier is determined by total USD raised at presale end (31.10.2027).
+ *  Tier is determined by total USD raised, fixed once at finalize().
  *
  *  NO TGE unlock. 0% at launch, fixed. Pure per-second linear vesting from
  *  tgeTimestamp over the tier duration — no cliff, no monthly steps.
  *
  *  Funding level           Vesting duration
- *  Tier 1  Softcap $12.1M   12 months
+ *  Tier 1  Softcap $10M     12 months
  *  Tier 2  ≥$20M            15 months
  *  Tier 3  ≥$28M            18 months
  *  Tier 4  ≥$36M            21 months
  *  Tier 5  ≥$44M (Hardcap)  24 months
  *
  *  GCORE tokens are held here (Mint-as-Sold from PresaleContract).
+ *  Early-Bird allocations are imported via importFromSeed() and minted here by
+ *  the PresaleContract at a successful finalize (totalSeedImported).
  *  Investors call claimTokens() to receive vested amounts post-TGE.
  */
 contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
@@ -66,13 +70,14 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
     mapping(address => bool) private _isInvestor;
 
     uint256 public activeTier;        // 0–4, set at finalize
-    uint256 public tgeTimestamp;      // Set by admin at TGE (Nov 2027)
+    uint256 public tgeTimestamp;      // Set by PresaleContract in finalize() (success)
     bool    public vestingActive;     // True after setFundingLevel called
     bool    public presaleFailed;     // True if softcap not reached — enables burnOnFailure
 
     address public seedContract;
     bool    public seedContractSet;
     mapping(address => bool) public seedAllocationImported;
+    uint256 public totalSeedImported;                      // minted at finalize (success)
 
     // ─── Custom errors ──────────────────────────────────────────────────────
     error ZeroAddress();
@@ -86,6 +91,7 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
     error NothingToBurn();
     error SeedContractNotSet();
     error VestingAlreadyActive();
+    error SeedSaleStillActive();
     error TGENotReached();
     error NothingToClaim();
 
@@ -152,7 +158,7 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
         emit FundingLevelSet(totalRaisedUSD, activeTier);
     }
 
-    /// @notice Admin sets TGE timestamp after presale end (Nov 2027).
+    /// @notice Sets the TGE timestamp. Called once by PresaleContract.finalize() (success).
     function setTGE(uint256 _tgeTimestamp) external onlyRole(PRESALE_ROLE) {
         if (!vestingActive)                    revert VestingNotActive();
         if (tgeTimestamp != 0)                 revert TGEAlreadySet();
@@ -184,13 +190,16 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     /// @notice Permissionless paginated import of seed allocations into VestingContract.
-    ///         Must be called before presale finalization (vestingActive == false).
-    ///         Guard seedAllocationImported prevents double-import per address.
+    ///         Only possible after the seed sale is closed (saleActive == false) and
+    ///         before presale finalization (vestingActive == false). Each investor
+    ///         is imported once; a closed seed sale cannot change allocations.
     function importFromSeed(uint256 offset, uint256 limit) external {
         if (!seedContractSet) revert SeedContractNotSet();
         if (vestingActive)    revert VestingAlreadyActive();
 
         ISeedContract seed = ISeedContract(seedContract);
+        if (seed.saleActive()) revert SeedSaleStillActive();
+
         address[] memory addrs = seed.getInvestors(offset, limit);
 
         for (uint256 i; i < addrs.length; i++) {
@@ -200,6 +209,7 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
             if (amount == 0) continue;
 
             seedAllocationImported[inv] = true;
+            totalSeedImported          += amount;
             if (!_isInvestor[inv]) {
                 _isInvestor[inv] = true;
                 investors.push(inv);
@@ -207,6 +217,14 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
             allocation[inv] += amount;
             emit AllocationAdded(inv, amount);
         }
+    }
+
+    /// @notice True once every GCORE sold in the SeedContract has been imported.
+    ///         Checked by PresaleContract.finalize() on success. False while no
+    ///         SeedContract is set, so the import cannot be skipped by accident.
+    function seedImportComplete() external view returns (bool) {
+        if (!seedContractSet) return false;
+        return totalSeedImported == ISeedContract(seedContract).totalSold();
     }
 
     // ─── Investor: claim vested tokens ──────────────────────────────────────
@@ -274,7 +292,7 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
     // ─── Tier initialization ────────────────────────────────────────────────
     function _initTiers() private {
         // No TGE unlock in any tier — pure linear over the duration.
-        tiers[0] = VestingTier({ vestingMonths: 12 }); // Tier 1: Softcap $12.1M
+        tiers[0] = VestingTier({ vestingMonths: 12 }); // Tier 1: Softcap $10M
         tiers[1] = VestingTier({ vestingMonths: 15 }); // Tier 2: ≥$20M
         tiers[2] = VestingTier({ vestingMonths: 18 }); // Tier 3: ≥$28M
         tiers[3] = VestingTier({ vestingMonths: 21 }); // Tier 4: ≥$36M
