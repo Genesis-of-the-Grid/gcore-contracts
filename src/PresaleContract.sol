@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.24;
+pragma solidity 0.8.39;
 
 import "@openzeppelin/contracts/access/AccessControl.sol";
 import "@openzeppelin/contracts/utils/Pausable.sol";
@@ -47,19 +47,22 @@ interface AggregatorV3Interface {
  * @notice Manages the 6-phase GCORE presale (Jan 2027 – Oct 2027).
  *
  *  Phases:
- *   I   Genesis Awakens    $0.04  01.01–31.01.2027  50M  Rush×1.50
+ *   I   Genesis Awakens    $0.04  01.01–31.01.2027  50M  Rush×1.50 (opens 12:00 UTC)
  *   II  Echoes of Bastion  $0.05  01.02–28.02.2027  50M  Rush×1.25
  *   III Architects Arise   $0.06  01.03–31.03.2027  50M  Rush×1.20
  *   IV  Founders Assemble  $0.07  01.04–30.04.2027 125M  Rush×1.20
  *   V   The Last Bastion   $0.08  01.05–31.05.2027 125M  Rush×1.25
  *   VI  The Last Gate      $0.09  01.06–31.10.2027 200M  Rush×1.15 (alternating)
+ *       Phase VI also takes over the unsold part of the 10M Early Bird
+ *       allocation, see rolloverEarlyBird().
  *
  *  Rush: last 7 days per phase (Phase VI: last 11 days, operator-toggled).
  *  Rush multiplier applies to TOKEN QUANTITY, not price.
  *  Softcap: USD 10'000'000  |  Presale end: 31.10.2027
  *
- *  Supply: 90M fixed at deploy + 600M phase pools + up to 10M Early Bird
- *  (minted at finalize from the imported seed allocations) = 700M max.
+ *  Supply: 90M fixed at deploy + 600M phase pools + 10M Early Bird = 700M max.
+ *  Sold Early Bird tokens are minted at finalize from the imported seed
+ *  allocations; unsold ones roll over into the Phase VI pool.
  *
  *  DEX liquidity: 4% of the minted total supply, fixed at finalize.
  *  The LiquidityLock holds 28M GCORE (= 4% of 700M) as the upper bound and
@@ -95,6 +98,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     error StaleOraclePrice();
     error StaleOracleRound();
     error SeedImportIncomplete();
+    error PresaleNotStarted();
 
     // ─── External contracts ─────────────────────────────────────────────────
     IGCOREToken       public immutable gcore;
@@ -114,6 +118,9 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     uint256 public constant DEX_LIQUIDITY_MAX     = 28_000_000 * 1e18;   // minted to LiquidityLock at deploy
     uint256 public constant DEX_LISTING_PRICE_USD = 0.10 ether;          // USD per GCORE, 18 dec
 
+    // Early Bird: the unsold part rolls over into Phase VI.
+    uint256 public constant EARLY_BIRD_ALLOCATION = 10_000_000 * 1e18;
+
     // ─── Phase definitions ──────────────────────────────────────────────────
     struct Phase {
         uint256 startTime;
@@ -129,6 +136,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
 
     Phase[6] public phases;
     bool     public phaseVIRushActive; // Operator-controlled rush toggle for Phase VI
+    bool     public earlyBirdRolledOver; // Unsold Early Bird tokens added to Phase VI
 
     // ─── Investor records ───────────────────────────────────────────────────
     struct InvestorData {
@@ -170,6 +178,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     event PhaseExhausted(uint8 indexed phaseIdx, address indexed closer, bool wasSweep);
     event ContractsLinked(address vesting, address refund, address ops);
     event SeedAllocationsMinted(uint256 gcoreAmount);
+    event EarlyBirdRolledOver(uint256 unsoldGcore, uint256 newPhaseVIPool);
     event DexLiquidityConfigured(uint256 gcoreAmount, uint256 usdtAmount, uint256 usdtSent);
 
     // ─── Constructor ────────────────────────────────────────────────────────
@@ -248,6 +257,24 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
         if (_activePhaseIndex() != 5) revert NotPhaseVI();
         phaseVIRushActive = active;
         emit RushToggled(active);
+    }
+
+    // ─── Early Bird rollover into Phase VI ──────────────────────────────────
+    /// @notice Adds the Early Bird tokens that were not sold to the Phase VI pool.
+    ///         Permissionless and one-time: the amount follows from the imported
+    ///         seed allocations, the caller cannot influence it. Needs the Early
+    ///         Bird to be closed and fully imported, and the presale started.
+    function rolloverEarlyBird() external {
+        if (earlyBirdRolledOver)                    revert AlreadySet();
+        if (block.timestamp < phases[0].startTime)  revert PresaleNotStarted();
+        if (!vestingContract.seedImportComplete())  revert SeedImportIncomplete();
+
+        earlyBirdRolledOver = true;
+        uint256 unsold  = EARLY_BIRD_ALLOCATION - vestingContract.totalSeedImported();
+        uint256 newPool = phases[5].tokenPool + unsold;
+        phases[5].tokenPool = newPool;
+
+        emit EarlyBirdRolledOver(unsold, newPool);
     }
 
     // ─── Purchase: BNB ──────────────────────────────────────────────────────
@@ -552,7 +579,10 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
         refundContract.enableRefund{value: bnbBalance}();
     }
 
+    /// @dev Not exhausted before the Early Bird rollover: until then Phase VI can
+    ///      still grow, so an early finalize would cut off those tokens.
     function _allPoolsExhausted() internal view returns (bool) {
+        if (!earlyBirdRolledOver) return false;
         for (uint256 i = 0; i < 6; i++) {
             if (phases[i].tokensSold < phases[i].tokenPool) return false;
         }
@@ -570,13 +600,13 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
 
     // ─── Phase initialization ───────────────────────────────────────────────
     // Timestamps (UTC):
-    //   Jan 1, 2027 = 1798761600   Feb 1 = 1801440000   Mar 1 = 1803859200
+    //   Jan 1, 2027 12:00 = 1798804800   Feb 1 = 1801440000   Mar 1 = 1803859200
     //   Apr 1, 2027 = 1806537600   May 1, 2027 = 1809129600
     //   Jun 1, 2027 = 1811808000   Nov 1, 2027 = 1825027200
     function _initPhases() private {
         // Phase I — Genesis Awakens
         phases[0] = Phase({
-            startTime:      1798761600,          // 01.01.2027
+            startTime:      1798804800,          // 01.01.2027 12:00 UTC (13:00 CET)
             endTime:        1801439999,          // 31.01.2027 23:59:59
             pricePerGcore:  0.04 ether,          // $0.04
             tokenPool:      50_000_000 * 1e18,
@@ -644,7 +674,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
             startTime:      1811808000,          // 01.06.2027
             endTime:        1825027199,          // 31.10.2027 23:59:59
             pricePerGcore:  0.09 ether,          // $0.09
-            tokenPool:      200_000_000 * 1e18,  // 210M - 10M Early Bird (26.11.2026)
+            tokenPool:      200_000_000 * 1e18,  // 210M - 10M Early Bird; unsold part: rolloverEarlyBird()
             tokensSold:     0,
             minTicketUSD:   100 * 1e18,          // $100
             rushMultiplier: 1.15 ether,          // ×1.15
