@@ -13,7 +13,7 @@ reviews and independent audit
 | **Standard** | BEP-20 (ERC-20 + Burnable + Permit) |
 | **Chain** | BNB Chain |
 | **Max supply** | 700,000,000 GCORE (hard cap, enforced in `mint()`) |
-| **Solidity** | `^0.8.24` (presale) · `0.8.35` (Early Bird) |
+| **Solidity** | `0.8.39` (presale) · `0.8.35` (Early Bird) |
 | **Dependencies** | OpenZeppelin Contracts (only) |
 | **License** | MIT |
 
@@ -106,7 +106,7 @@ whichever happens first.
 
 | Phase | Name | Price | Window | Pool | Min. ticket | Rush |
 |---|---|---:|---|---:|---:|---:|
-| I | Genesis Awakens | $0.04 | 01.01 – 31.01.2027 | 50,000,000 | $100 | ×1.50 |
+| I | Genesis Awakens | $0.04 | 01.01 (12:00 UTC) – 31.01.2027 | 50,000,000 | $100 | ×1.50 |
 | II | Echoes of the Bastion | $0.05 | 01.02 – 28.02.2027 | 50,000,000 | $100 | ×1.25 |
 | III | Architects Arise | $0.06 | 01.03 – 31.03.2027 | 50,000,000 | $100 | ×1.20 |
 | IV | Founders Assemble | $0.07 | 01.04 – 30.04.2027 | 125,000,000 | $100 | ×1.20 |
@@ -118,7 +118,11 @@ operator-toggled). The multiplier increases the **token quantity received**, not
 price paid — the buyer's USD outlay is unchanged.
 
 - **Softcap:** USD 10,000,000
-- **Hardcap:** USD 44,250,000 (all pools sold, without rush)
+- **Early Bird rollover:** Early Bird tokens that were not sold are added to the Phase VI pool
+  through `rolloverEarlyBird()`. It is permissionless and runs once, after the presale has
+  started and all Early Bird allocations are imported. The 700M maximum supply is unchanged.
+- **Hardcap:** USD 44,250,000 (the six pools above sold out, without rush), plus USD 0.09 per
+  Early Bird token that rolls over
 - **Payment:** BNB or USDT. BNB is converted at the Chainlink BNB/USD rate, rejected if
   the feed is stale (>1 h), non-positive, or from a stale round.
 - **Access:** purchasing requires KYC whitelisting.
@@ -268,7 +272,7 @@ match. `foundry.toml` in this repository pins the rest of what verification depe
 
 | Setting | Presale (`src/`) | Early Bird (`earlybird/`) |
 |---|---|---|
-| `solc` | `0.8.35` | `0.8.35` |
+| `solc` | `0.8.39` | `0.8.35` |
 | `evm_version` | `cancun` | **`paris`** |
 | `optimizer` | enabled, `200` runs | enabled, `200` runs |
 | `bytecode_hash` | `none` | default (metadata kept) |
@@ -300,7 +304,8 @@ above. The authoritative verified source for the deployed contract is on
 `earlybird/SeedContract.sol` is independent — it is deployed on its own, ahead of and
 separately from everything below, and takes no constructor reference to any of these
 contracts. The link runs the other way and only later: `VestingContract.setSeedContract()`
-followed by `importFromSeed()`, which reverts while the Early Bird sale is still active.
+followed by `importFromSeed()`, which reverts while the Early Bird sale is still active, and
+`PresaleContract.rolloverEarlyBird()`.
 
 The seven presale contracts have circular references, so they are wired up in this order:
 
