@@ -5,16 +5,24 @@ import "@openzeppelin/contracts/access/AccessControl.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/utils/math/SafeCast.sol";
+import "./ILiquidityLock.sol";
 
+/// @author Elementi Studios Labs GmbH
+/// @notice PancakeSwap V2 router, only used to look up the factory.
 interface IPancakeRouter {
     function factory() external view returns (address);
 }
 
+/// @author Elementi Studios Labs GmbH
+/// @notice PancakeSwap V2 factory.
 interface IPancakeFactory {
     function getPair(address tokenA, address tokenB) external view returns (address pair);
     function createPair(address tokenA, address tokenB) external returns (address pair);
 }
 
+/// @author Elementi Studios Labs GmbH
+/// @notice PancakeSwap V2 pair.
 interface IPancakePair {
     function token0() external view returns (address);
     function totalSupply() external view returns (uint256);
@@ -22,12 +30,15 @@ interface IPancakePair {
     function mint(address to) external returns (uint256 liquidity);
 }
 
+/// @author Elementi Studios Labs GmbH
+/// @notice Burn function of the GCORE token.
 interface IBurnableGCORE {
     function burn(uint256 amount) external;
 }
 
 /**
  * @title LiquidityLock
+ * @author Elementi Studios Labs GmbH
  * @notice DEX Liquidity Time-Lock for PancakeSwap launch.
  *
  *  Holdings: 4% of the minted GCORE supply + the matching USDT at USD 0.10
@@ -56,7 +67,7 @@ interface IBurnableGCORE {
  *  already has LP holders does its price apply, and then it must be within
  *  `slippageBps` of the target price.
  */
-contract LiquidityLock is AccessControl, ReentrancyGuard {
+contract LiquidityLock is ILiquidityLock, AccessControl, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     bytes32 public constant ADMIN_ROLE   = keccak256("ADMIN_ROLE");
@@ -70,8 +81,8 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
 
     // ─── Lock state ─────────────────────────────────────────────────────────
     uint256 public constant LOCK_DURATION = 730 days; // 24 months
-    uint256 public lockStartTime;
-    uint256 public lockEndTime;
+    uint48  public lockStartTime;
+    uint48  public lockEndTime;
     bool    public liquidityAdded;
 
     // ─── Pool amounts (set once by PresaleContract at finalize) ─────────────
@@ -104,6 +115,10 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
     event LiquidityAdded(uint256 gcoreAmount, uint256 usdtAmount, uint256 lpAmount);
     event LiquidityWithdrawn(address recipient, uint256 lpAmount);
 
+    /// @notice Sets the USDT token and the PancakeSwap router, and gives `admin` the admin roles.
+    /// @param _usdt          USDT token
+    /// @param _pancakeRouter PancakeSwap V2 router
+    /// @param admin          Initial holder of DEFAULT_ADMIN_ROLE and ADMIN_ROLE
     constructor(
         address _usdt,
         address _pancakeRouter,
@@ -134,7 +149,7 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
     /// @param gcoreAmount  GCORE for the pool (4% of minted supply, ≤ balance)
     /// @param usdtAmount   USDT for the pool (gcoreAmount x USD 0.10)
     function configureLiquidity(uint256 gcoreAmount, uint256 usdtAmount)
-        external onlyRole(PRESALE_ROLE) nonReentrant
+        external override nonReentrant onlyRole(PRESALE_ROLE)
     {
         if (liquidityConfigured) revert AlreadySet();
         if (!tokenSet)           revert TokenNotSet();
@@ -164,7 +179,7 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
     ///         (e.g. 100 = 1%). A pair without LP holders is filled at the
     ///         configured amounts, whatever it holds.
     function addLiquidityToPancakeSwap(uint256 slippageBps)
-        external onlyRole(ADMIN_ROLE) nonReentrant
+        external nonReentrant onlyRole(ADMIN_ROLE)
     {
         if (liquidityAdded)       revert LiquidityAlreadyAdded();
         if (!liquidityConfigured) revert NotConfigured();
@@ -172,6 +187,7 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
 
         uint256 gcoreAmount = gcoreForLiquidity;
         uint256 usdtAmount  = usdtForLiquidity;
+        if (gcoreAmount == 0 || usdtAmount == 0) revert ZeroAmounts();
         if (gcore.balanceOf(address(this)) < gcoreAmount) revert InsufficientGCORE();
         if (usdt.balanceOf(address(this))  < usdtAmount)  revert InsufficientUSDT();
 
@@ -185,8 +201,8 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
 
         lpToken        = IERC20(pair);
         liquidityAdded = true;
-        lockStartTime  = block.timestamp;
-        lockEndTime    = block.timestamp + LOCK_DURATION;
+        lockStartTime  = SafeCast.toUint48(block.timestamp);
+        lockEndTime    = SafeCast.toUint48(block.timestamp + LOCK_DURATION);
 
         // Send both sides and mint in the same transaction: nothing can happen
         // in between, so the pair cannot be re-priced after the check above.
@@ -217,7 +233,7 @@ contract LiquidityLock is AccessControl, ReentrancyGuard {
     }
 
     // ─── Withdraw LP tokens after 24-month lock ─────────────────────────────
-    function withdrawLP(address recipient) external onlyRole(ADMIN_ROLE) nonReentrant {
+    function withdrawLP(address recipient) external nonReentrant onlyRole(ADMIN_ROLE) {
         if (!liquidityAdded)                    revert LiquidityNotAdded();
         if (block.timestamp < lockEndTime)       revert StillLocked();
         if (recipient == address(0))             revert ZeroAddress();

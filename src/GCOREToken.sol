@@ -6,9 +6,11 @@ import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Burnable.sol";
 import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
 import "@openzeppelin/contracts/access/AccessControl.sol";
 import "@openzeppelin/contracts/utils/Pausable.sol";
+import "./IGCOREToken.sol";
 
 /**
  * @title GCOREToken
+ * @author Elementi Studios Labs GmbH
  * @notice BEP-20 Genesis Core Token — 700'000'000 GCORE max supply.
  *         Presale portion (610M) is Mint-as-Sold via PresaleContract.
  *         Fixed allocations are minted at deployment to respective contracts.
@@ -18,7 +20,7 @@ import "@openzeppelin/contracts/utils/Pausable.sol";
  *   2. Deploy GCOREToken (mints fixed allocations in constructor)
  *   3. Call setPresaleContract(presaleAddress) — one-time, grants MINTER_ROLE
  */
-contract GCOREToken is ERC20, ERC20Burnable, ERC20Permit, AccessControl, Pausable {
+contract GCOREToken is IGCOREToken, ERC20, ERC20Burnable, ERC20Permit, AccessControl, Pausable {
     bytes32 public constant ADMIN_ROLE  = keccak256("ADMIN_ROLE");
     bytes32 public constant MINTER_ROLE = keccak256("MINTER_ROLE");
 
@@ -41,17 +43,21 @@ contract GCOREToken is ERC20, ERC20Burnable, ERC20Permit, AccessControl, Pausabl
     error PresaleContractAlreadySet();
 
     event TokensMinted(address indexed to, uint256 amount);
+    event PresaleContractSet(address indexed presale);
+    event PauseStatusChanged(address indexed admin, bool isPaused);
 
+    /// @notice Mints the fixed allocations (90M GCORE) and gives `admin` the admin roles.
+    /// @param liquidityLock   LiquidityLock contract, receives 28M
+    /// @param teamVesting     TeamVesting contract, receives 52M
+    /// @param communityWallet Community wallet, receives 10M
+    /// @param admin           Initial holder of DEFAULT_ADMIN_ROLE and ADMIN_ROLE
     constructor(
         address liquidityLock,
         address teamVesting,
         address communityWallet,
         address admin
     ) ERC20("Genesis Core Token", "GCORE") ERC20Permit("Genesis Core Token") {
-        if (liquidityLock   == address(0)) revert ZeroAddress();
-        if (teamVesting     == address(0)) revert ZeroAddress();
-        if (communityWallet == address(0)) revert ZeroAddress();
-        if (admin           == address(0)) revert ZeroAddress();
+        if (admin == address(0)) revert ZeroAddress();
 
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(ADMIN_ROLE, admin);
@@ -72,23 +78,32 @@ contract GCOREToken is ERC20, ERC20Burnable, ERC20Permit, AccessControl, Pausabl
         if (_presale == address(0)) revert ZeroAddress();
         presaleContract = _presale;
         _grantRole(MINTER_ROLE, _presale);
+        emit PresaleContractSet(_presale);
     }
 
     function _mintAlloc(address to, uint256 amount) private {
+        if (to == address(0)) revert ZeroAddress();
         _mint(to, amount);
         emit TokensMinted(to, amount);
     }
 
     /// @notice Mint-as-Sold: called by PresaleContract on each purchase.
-    function mint(address to, uint256 amount) external onlyRole(MINTER_ROLE) {
+    function mint(address to, uint256 amount) external override onlyRole(MINTER_ROLE) {
         if (to == address(0)) revert ZeroAddress();
         if (totalSupply() + amount > MAX_SUPPLY) revert ExceedsMaxSupply();
         _mint(to, amount);
         emit TokensMinted(to, amount);
     }
 
-    function pause()   external onlyRole(ADMIN_ROLE) { _pause(); }
-    function unpause() external onlyRole(ADMIN_ROLE) { _unpause(); }
+    function pause() external onlyRole(ADMIN_ROLE) {
+        _pause();
+        emit PauseStatusChanged(msg.sender, true);
+    }
+
+    function unpause() external onlyRole(ADMIN_ROLE) {
+        _unpause();
+        emit PauseStatusChanged(msg.sender, false);
+    }
 
     /// @dev Blocks all transfers (including mint/burn) when paused.
     function _update(address from, address to, uint256 value)

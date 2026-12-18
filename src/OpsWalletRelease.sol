@@ -6,9 +6,11 @@ import "@openzeppelin/contracts/access/Ownable2Step.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "./IOpsWalletRelease.sol";
 
 /**
  * @title OpsWalletRelease
+ * @author Elementi Studios Labs GmbH
  * @notice One-time Ops-Wallet release of USD 550'000 after Softcap.
  *
  *  Amount: USD 550'000 (fixed, one-time)
@@ -29,7 +31,7 @@ import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
  *      Ownable2Step: ownership transfer requires the new owner to accept, which
  *      makes it impossible to hand control to an unusable address by mistake.
  */
-contract OpsWalletRelease is Ownable2Step, ReentrancyGuard {
+contract OpsWalletRelease is IOpsWalletRelease, Ownable2Step, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     IERC20 public immutable usdt;
@@ -53,7 +55,17 @@ contract OpsWalletRelease is Ownable2Step, ReentrancyGuard {
     // ─── Events ─────────────────────────────────────────────────────────────
     event ReleaseEnabled(uint256 usdtReceived);
     event FundsReleased(address indexed recipient, uint256 amount);
+    event PresaleContractSet(address indexed presale);
 
+    /// @dev Only the linked PresaleContract may call.
+    modifier onlyPresale() {
+        if (msg.sender != presaleContract) revert NotPresale();
+        _;
+    }
+
+    /// @notice Sets the USDT token and the owner.
+    /// @param _usdt  USDT token
+    /// @param _owner Initial owner (handed over to the project Safe after deploy)
     constructor(address _usdt, address _owner) Ownable(_owner) {
         if (_usdt == address(0)) revert ZeroAddress();
         usdt = IERC20(_usdt);
@@ -64,12 +76,12 @@ contract OpsWalletRelease is Ownable2Step, ReentrancyGuard {
         if (presaleContract != address(0)) revert AlreadySet();
         if (_presale == address(0))        revert ZeroAddress();
         presaleContract = _presale;
+        emit PresaleContractSet(_presale);
     }
 
     // ─── Called by PresaleContract on Softcap success ───────────────────────
-    function enableRelease() external {
-        if (msg.sender != presaleContract) revert NotPresale();
-        if (releaseEnabled)                revert AlreadyEnabled();
+    function enableRelease() external override onlyPresale {
+        if (releaseEnabled) revert AlreadyEnabled();
         releaseEnabled = true;
         emit ReleaseEnabled(usdt.balanceOf(address(this)));
     }
@@ -78,7 +90,7 @@ contract OpsWalletRelease is Ownable2Step, ReentrancyGuard {
     /// @notice Pays out the operational budget once. After this call no further
     ///         release is possible — any remaining balance stays locked, by design.
     function release(address recipient, uint256 usdtAmount)
-        external onlyOwner nonReentrant
+        external nonReentrant onlyOwner
     {
         if (!releaseEnabled)         revert ReleaseNotEnabled();
         if (fundsReleased)           revert AlreadyReleased();

@@ -6,11 +6,18 @@ import "@openzeppelin/contracts/utils/Pausable.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/utils/math/Math.sol";
+import "@openzeppelin/contracts/utils/math/SafeCast.sol";
+import "./IVestingContract.sol";
 
+/// @author Elementi Studios Labs GmbH
+/// @notice Burn function of the GCORE token.
 interface IBurnable {
     function burn(uint256 amount) external;
 }
 
+/// @author Elementi Studios Labs GmbH
+/// @notice Read access to the Early Bird contract.
 interface ISeedContract {
     function investorCount() external view returns (uint256);
     function getInvestors(uint256 offset, uint256 limit) external view returns (address[] memory);
@@ -21,6 +28,7 @@ interface ISeedContract {
 
 /**
  * @title VestingContract
+ * @author Elementi Studios Labs GmbH
  * @notice Dynamic vesting for presale investors.
  *
  *  All investors receive the SAME vesting tier, regardless of purchase phase.
@@ -41,7 +49,7 @@ interface ISeedContract {
  *  the PresaleContract at a successful finalize (totalSeedImported).
  *  Investors call claimTokens() to receive vested amounts post-TGE.
  */
-contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
+contract VestingContract is IVestingContract, AccessControl, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     bytes32 public constant ADMIN_ROLE    = keccak256("ADMIN_ROLE");
@@ -70,14 +78,14 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
     mapping(address => bool) private _isInvestor;
 
     uint256 public activeTier;        // 0–4, set at finalize
-    uint256 public tgeTimestamp;      // Set by PresaleContract in finalize() (success)
+    uint48  public tgeTimestamp;      // Set by PresaleContract in finalize() (success)
     bool    public vestingActive;     // True after setFundingLevel called
     bool    public presaleFailed;     // True if softcap not reached — enables burnOnFailure
 
     address public seedContract;
     bool    public seedContractSet;
     mapping(address => bool) public seedAllocationImported;
-    uint256 public totalSeedImported;                      // minted at finalize (success)
+    uint256 public override totalSeedImported;                    // minted at finalize (success)
 
     // ─── Custom errors ──────────────────────────────────────────────────────
     error ZeroAddress();
@@ -103,7 +111,12 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
     event TokensClaimed(address indexed investor, uint256 amount);
     event TokensBurned(uint256 amount);
     event SeedContractSet(address indexed seedContract);
+    event TokenSet(address indexed gcore);
+    event VestingTierSet(uint256 indexed tierIndex, uint256 vestingMonths);
+    event PauseStatusChanged(address indexed admin, bool isPaused);
 
+    /// @notice Gives `admin` the admin roles and sets the five vesting tiers.
+    /// @param admin Initial holder of DEFAULT_ADMIN_ROLE and ADMIN_ROLE
     constructor(address admin) {
         if (admin == address(0)) revert ZeroAddress();
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
@@ -117,11 +130,12 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
         if (_gcore == address(0))  revert ZeroAddress();
         gcore    = IERC20(_gcore);
         tokenSet = true;
+        emit TokenSet(_gcore);
     }
 
     // ─── Called by PresaleContract on each purchase ─────────────────────────
     function addAllocation(address investor, uint256 gcoreAmount)
-        external onlyRole(PRESALE_ROLE)
+        external override onlyRole(PRESALE_ROLE)
     {
         if (investor == address(0)) revert ZeroAddress();
         if (gcoreAmount == 0)       revert ZeroAmount();
@@ -135,7 +149,7 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     // ─── Called by PresaleContract at finalize (failure path) ───────────────
-    function markPresaleFailed() external onlyRole(PRESALE_ROLE) {
+    function markPresaleFailed() external override onlyRole(PRESALE_ROLE) {
         if (!vestingActive)  revert VestingNotActive();
         if (presaleFailed)   revert AlreadyMarked();
         presaleFailed = true;
@@ -144,7 +158,7 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
 
     // ─── Called by PresaleContract at finalize ──────────────────────────────
     function setFundingLevel(uint256 totalRaisedUSD)
-        external onlyRole(PRESALE_ROLE)
+        external override onlyRole(PRESALE_ROLE)
     {
         if (vestingActive) revert AlreadySet();
         vestingActive = true;
@@ -159,24 +173,24 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     /// @notice Sets the TGE timestamp. Called once by PresaleContract.finalize() (success).
-    function setTGE(uint256 _tgeTimestamp) external onlyRole(PRESALE_ROLE) {
+    function setTGE(uint256 _tgeTimestamp) external override onlyRole(PRESALE_ROLE) {
         if (!vestingActive)                    revert VestingNotActive();
         if (tgeTimestamp != 0)                 revert TGEAlreadySet();
         if (_tgeTimestamp <= block.timestamp)  revert TGENotInFuture();
-        tgeTimestamp = _tgeTimestamp;
+        tgeTimestamp = SafeCast.toUint48(_tgeTimestamp);
         emit TGESet(_tgeTimestamp);
     }
 
     // ─── Admin: burn stuck tokens after presale failure ─────────────────────
     /// @notice Burns all GCORE held here if presale failed (Softcap not reached).
-    function burnOnFailure() external onlyRole(ADMIN_ROLE) {
+    function burnOnFailure() external nonReentrant onlyRole(ADMIN_ROLE) {
         if (!presaleFailed) revert PresaleNotFailed();
 
         uint256 balance = gcore.balanceOf(address(this));
         if (balance == 0) revert NothingToBurn();
 
-        IBurnable(address(gcore)).burn(balance);
         emit TokensBurned(balance);
+        IBurnable(address(gcore)).burn(balance);
     }
 
     // ─── Seed import ────────────────────────────────────────────────────────
@@ -193,7 +207,7 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
     ///         Only possible after the seed sale is closed (saleActive == false) and
     ///         before presale finalization (vestingActive == false). Each investor
     ///         is imported once; a closed seed sale cannot change allocations.
-    function importFromSeed(uint256 offset, uint256 limit) external {
+    function importFromSeed(uint256 offset, uint256 limit) external nonReentrant {
         if (!seedContractSet) revert SeedContractNotSet();
         if (vestingActive)    revert VestingAlreadyActive();
 
@@ -222,13 +236,13 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
     /// @notice True once every GCORE sold in the SeedContract has been imported.
     ///         Checked by PresaleContract.finalize() on success. False while no
     ///         SeedContract is set, so the import cannot be skipped by accident.
-    function seedImportComplete() external view returns (bool) {
+    function seedImportComplete() external view override returns (bool) {
         if (!seedContractSet) return false;
         return totalSeedImported == ISeedContract(seedContract).totalSold();
     }
 
     // ─── Investor: claim vested tokens ──────────────────────────────────────
-    function claimTokens() external whenNotPaused nonReentrant {
+    function claimTokens() external nonReentrant whenNotPaused {
         if (!vestingActive)                                    revert VestingNotActive();
         if (tgeTimestamp == 0 || block.timestamp < tgeTimestamp) revert TGENotReached();
 
@@ -256,7 +270,7 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
         uint256 elapsed = block.timestamp - tgeTimestamp;
         if (elapsed > duration) elapsed = duration;
 
-        uint256 totalVested    = (total * elapsed) / duration;
+        uint256 totalVested    = Math.mulDiv(total, elapsed, duration);
         uint256 alreadyClaimed = claimed[investor];
 
         if (totalVested <= alreadyClaimed) return 0;
@@ -282,8 +296,15 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
         claimable       = claimableAmount(investor);
     }
 
-    function pause()   external onlyRole(ADMIN_ROLE) { _pause(); }
-    function unpause() external onlyRole(ADMIN_ROLE) { _unpause(); }
+    function pause() external onlyRole(ADMIN_ROLE) {
+        _pause();
+        emit PauseStatusChanged(msg.sender, true);
+    }
+
+    function unpause() external onlyRole(ADMIN_ROLE) {
+        _unpause();
+        emit PauseStatusChanged(msg.sender, false);
+    }
 
     function investorCount() external view returns (uint256) {
         return investors.length;
@@ -292,10 +313,15 @@ contract VestingContract is AccessControl, Pausable, ReentrancyGuard {
     // ─── Tier initialization ────────────────────────────────────────────────
     function _initTiers() private {
         // No TGE unlock in any tier — pure linear over the duration.
-        tiers[0] = VestingTier({ vestingMonths: 12 }); // Tier 1: Softcap $10M
-        tiers[1] = VestingTier({ vestingMonths: 15 }); // Tier 2: ≥$20M
-        tiers[2] = VestingTier({ vestingMonths: 18 }); // Tier 3: ≥$28M
-        tiers[3] = VestingTier({ vestingMonths: 21 }); // Tier 4: ≥$36M
-        tiers[4] = VestingTier({ vestingMonths: 24 }); // Tier 5: ≥$44M Hardcap
+        _setTier(0, 12); // Tier 1: Softcap $10M
+        _setTier(1, 15); // Tier 2: ≥$20M
+        _setTier(2, 18); // Tier 3: ≥$28M
+        _setTier(3, 21); // Tier 4: ≥$36M
+        _setTier(4, 24); // Tier 5: ≥$44M Hardcap
+    }
+
+    function _setTier(uint256 index, uint256 vestingMonths) private {
+        tiers[index] = VestingTier({ vestingMonths: vestingMonths });
+        emit VestingTierSet(index, vestingMonths);
     }
 }

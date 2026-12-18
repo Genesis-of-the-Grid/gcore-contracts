@@ -6,34 +6,17 @@ import "@openzeppelin/contracts/utils/Pausable.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/utils/Address.sol";
+import "@openzeppelin/contracts/utils/math/Math.sol";
+import "@openzeppelin/contracts/utils/math/SafeCast.sol";
+import "./IGCOREToken.sol";
+import "./IVestingContract.sol";
+import "./ILiquidityLock.sol";
+import "./IRefundContract.sol";
+import "./IOpsWalletRelease.sol";
 
-interface IGCOREToken {
-    function mint(address to, uint256 amount) external;
-    function totalSupply() external view returns (uint256);
-}
-
-interface IVestingContract {
-    function addAllocation(address investor, uint256 gcoreAmount) external;
-    function setFundingLevel(uint256 totalRaisedUSD) external;
-    function markPresaleFailed() external;
-    function setTGE(uint256 tgeTimestamp) external;
-    function totalSeedImported() external view returns (uint256);
-    function seedImportComplete() external view returns (bool);
-}
-
-interface ILiquidityLock {
-    function configureLiquidity(uint256 gcoreAmount, uint256 usdtAmount) external;
-}
-
-interface IRefundContract {
-    function enableRefund() external payable;
-    function depositUSDT(uint256 amount) external;
-}
-
-interface IOpsWalletRelease {
-    function enableRelease() external;
-}
-
+/// @author Elementi Studios Labs GmbH
+/// @notice Chainlink price feed.
 interface AggregatorV3Interface {
     function latestRoundData() external view returns (
         uint80 roundId, int256 answer, uint256 startedAt,
@@ -44,6 +27,7 @@ interface AggregatorV3Interface {
 
 /**
  * @title PresaleContract
+ * @author Elementi Studios Labs GmbH
  * @notice Manages the 6-phase GCORE presale (Jan 2027 – Oct 2027).
  *
  *  Phases:
@@ -89,7 +73,6 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     error NotWhitelisted();
     error NoUSDTSent();
     error NotFinalizedOrSuccess();
-    error BNBTransferFailed();
     error AlreadyTriggered();
     error SoftcapNotReached();
     error BelowMinTicket();
@@ -158,7 +141,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     bool    public finalized;
     bool    public presaleSuccess;
     bool    public softcapTriggered;
-    uint256 public tgeTimestamp;
+    uint48  public tgeTimestamp;
     uint256 public dexLiquidityGcore; // Set at finalize (success)
     uint256 public dexLiquidityUsdt;  // Set at finalize (success)
 
@@ -180,8 +163,31 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     event SeedAllocationsMinted(uint256 gcoreAmount);
     event EarlyBirdRolledOver(uint256 unsoldGcore, uint256 newPhaseVIPool);
     event DexLiquidityConfigured(uint256 gcoreAmount, uint256 usdtAmount, uint256 usdtSent);
+    event TGETimestampSet(uint256 tgeTimestamp);
+    event LiquidityLockSet(address indexed liquidityLock);
+    event FundsWithdrawn(address indexed custody, uint256 bnbAmount, uint256 usdtAmount);
+    event PauseStatusChanged(address indexed admin, bool isPaused);
+
+    // ─── Modifiers ──────────────────────────────────────────────────────────
+    /// @dev Purchases are only possible before finalize().
+    modifier whenSaleOpen() {
+        if (finalized) revert PresaleClosed();
+        _;
+    }
+
+    /// @dev Only KYC-approved wallets may buy.
+    modifier onlyWhitelisted() {
+        if (!investors[msg.sender].whitelisted) revert NotWhitelisted();
+        _;
+    }
 
     // ─── Constructor ────────────────────────────────────────────────────────
+    /// @notice Sets the token addresses and the price feed, gives `admin` the admin roles and
+    ///         sets up the six phases.
+    /// @param _gcore        GCORE token
+    /// @param _usdt         USDT token
+    /// @param _bnbPriceFeed Chainlink BNB/USD price feed
+    /// @param admin         Initial holder of DEFAULT_ADMIN_ROLE and ADMIN_ROLE
     constructor(
         address _gcore,
         address _usdt,
@@ -235,7 +241,8 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     function addToWhitelistBatch(address[] calldata addrs) external onlyRole(OPERATOR_ROLE) {
-        for (uint256 i = 0; i < addrs.length; i++) {
+        uint256 count = addrs.length;
+        for (uint256 i = 0; i < count; ++i) {
             if (addrs[i] != address(0) && !investors[addrs[i]].whitelisted) {
                 investors[addrs[i]].whitelisted = true;
                 if (!_inInvestorList[addrs[i]]) {
@@ -248,6 +255,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     function removeFromWhitelist(address investor) external onlyRole(OPERATOR_ROLE) {
+        if (investor == address(0)) revert ZeroAddress();
         investors[investor].whitelisted = false;
         emit WhitelistRemoved(investor);
     }
@@ -278,10 +286,8 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     // ─── Purchase: BNB ──────────────────────────────────────────────────────
-    function buyWithBNB() external payable whenNotPaused nonReentrant {
-        if (finalized)          revert PresaleClosed();
-        if (msg.value == 0)     revert NoBNBSent();
-        if (!investors[msg.sender].whitelisted) revert NotWhitelisted();
+    function buyWithBNB() external payable nonReentrant whenNotPaused whenSaleOpen onlyWhitelisted {
+        if (msg.value == 0) revert NoBNBSent();
 
         uint256 bnbPriceUSD = _getBNBPriceUSD();
         uint256 usdValue    = (msg.value * bnbPriceUSD) / 1e18;
@@ -303,10 +309,8 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     // ─── Purchase: USDT ─────────────────────────────────────────────────────
-    function buyWithUSDT(uint256 usdtAmount) external whenNotPaused nonReentrant {
-        if (finalized)           revert PresaleClosed();
-        if (usdtAmount == 0)     revert NoUSDTSent();
-        if (!investors[msg.sender].whitelisted) revert NotWhitelisted();
+    function buyWithUSDT(uint256 usdtAmount) external nonReentrant whenNotPaused whenSaleOpen onlyWhitelisted {
+        if (usdtAmount == 0) revert NoUSDTSent();
 
         usdt.safeTransferFrom(msg.sender, address(this), usdtAmount);
 
@@ -331,11 +335,12 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     ///         earlier than the default (finalize + 30 days) and still in the future.
     function setTGETimestamp(uint256 ts) external onlyRole(ADMIN_ROLE) {
         if (finalized) revert AlreadyFinalized();
-        tgeTimestamp = ts;
+        tgeTimestamp = SafeCast.toUint48(ts);
+        emit TGETimestampSet(ts);
     }
 
     /// @notice Finalizes presale. Callable after 31.10.2027 or if all pools exhausted.
-    function finalize() external onlyRole(ADMIN_ROLE) nonReentrant {
+    function finalize() external nonReentrant onlyRole(ADMIN_ROLE) {
         if (finalized) revert AlreadyFinalized();
         if (block.timestamp <= phases[5].endTime && !_allPoolsExhausted()) revert PresaleStillActive();
         if (address(vestingContract) == address(0)) revert ContractsNotSet();
@@ -348,7 +353,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
             // Default: TGE = now + 30 days. Manual setTGETimestamp() is respected
             // only if it is earlier — it cannot push TGE beyond the 30-day default.
             if (tgeTimestamp == 0 || tgeTimestamp > block.timestamp + 30 days) {
-                tgeTimestamp = block.timestamp + 30 days;
+                tgeTimestamp = SafeCast.toUint48(block.timestamp + 30 days);
             }
             if (tgeTimestamp <= block.timestamp) revert TGEInPast();
         }
@@ -364,16 +369,17 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     // ─── Admin: withdraw raised funds to custody (post-finalize, success) ───
-    function withdrawToCustody(address custodyAddress) external onlyRole(ADMIN_ROLE) nonReentrant {
+    function withdrawToCustody(address custodyAddress) external nonReentrant onlyRole(ADMIN_ROLE) {
         if (!finalized || !presaleSuccess) revert NotFinalizedOrSuccess();
         if (custodyAddress == address(0))  revert ZeroAddress();
 
         uint256 bnbBalance  = address(this).balance;
         uint256 usdtBalance = usdt.balanceOf(address(this));
 
+        emit FundsWithdrawn(custodyAddress, bnbBalance, usdtBalance);
+
         if (bnbBalance > 0) {
-            (bool ok,) = custodyAddress.call{value: bnbBalance}("");
-            if (!ok) revert BNBTransferFailed();
+            Address.sendValue(payable(custodyAddress), bnbBalance);
         }
         if (usdtBalance > 0) {
             usdt.safeTransfer(custodyAddress, usdtBalance);
@@ -411,7 +417,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     // ─── Admin: trigger softcap release (mid-presale) ───────────────────────
-    function triggerSoftcapRelease() external onlyRole(ADMIN_ROLE) nonReentrant {
+    function triggerSoftcapRelease() external nonReentrant onlyRole(ADMIN_ROLE) {
         if (softcapTriggered)           revert AlreadyTriggered();
         if (finalized)                  revert AlreadyFinalized();
         if (totalRaisedUSD < SOFTCAP_USD) revert SoftcapNotReached();
@@ -419,8 +425,15 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
     }
 
     // ─── Pause ──────────────────────────────────────────────────────────────
-    function pause()   external onlyRole(ADMIN_ROLE) { _pause(); }
-    function unpause() external onlyRole(ADMIN_ROLE) { _unpause(); }
+    function pause() external onlyRole(ADMIN_ROLE) {
+        _pause();
+        emit PauseStatusChanged(msg.sender, true);
+    }
+
+    function unpause() external onlyRole(ADMIN_ROLE) {
+        _unpause();
+        emit PauseStatusChanged(msg.sender, false);
+    }
 
     // ─── Internal: purchase logic ───────────────────────────────────────────
     function _processPurchase(address buyer, uint256 usdValue) internal returns (uint256 gcoreAmount) {
@@ -521,7 +534,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
         emit SoftcapReleaseTriggered(totalRaisedUSD, toSend);
     }
 
-    function _distributeOnSuccess(uint256 _tgeTimestamp) internal {
+    function _distributeOnSuccess(uint48 _tgeTimestamp) internal {
         // 1. Early Bird: every seed allocation must be imported, then backed by
         //    minted GCORE. importFromSeed() is locked once vesting is active, so
         //    an incomplete import here would leave seed buyers without tokens.
@@ -561,7 +574,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
         internal pure returns (uint256 gcoreAmount, uint256 usdtAmount)
     {
         uint256 supplyExclPool = supplyInclMaxPool - DEX_LIQUIDITY_MAX;
-        gcoreAmount = (supplyExclPool * DEX_LIQUIDITY_BPS) / (10_000 - DEX_LIQUIDITY_BPS);
+        gcoreAmount = Math.mulDiv(supplyExclPool, DEX_LIQUIDITY_BPS, 10_000 - DEX_LIQUIDITY_BPS);
         if (gcoreAmount > DEX_LIQUIDITY_MAX) gcoreAmount = DEX_LIQUIDITY_MAX;
         usdtAmount = (gcoreAmount * DEX_LISTING_PRICE_USD) / 1e18;
     }
@@ -596,6 +609,7 @@ contract PresaleContract is AccessControl, Pausable, ReentrancyGuard {
         if (liquidityLock != address(0)) revert AlreadySet();
         if (_liqLock == address(0))      revert ZeroAddress();
         liquidityLock = _liqLock;
+        emit LiquidityLockSet(_liqLock);
     }
 
     // ─── Phase initialization ───────────────────────────────────────────────

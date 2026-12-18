@@ -5,7 +5,12 @@ import "@openzeppelin/contracts/access/AccessControl.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/utils/Address.sol";
+import "@openzeppelin/contracts/utils/math/SafeCast.sol";
+import "./IRefundContract.sol";
 
+/// @author Elementi Studios Labs GmbH
+/// @notice Purchase records read from PresaleContract.
 interface IPresaleData {
     struct InvestorData {
         uint256 gcoreAllocated;
@@ -21,6 +26,7 @@ interface IPresaleData {
 
 /**
  * @title RefundContract
+ * @author Elementi Studios Labs GmbH
  * @notice Investor-initiated refund on Softcap failure.
  *
  *  Triggered by: Softcap not reached by 31.10.2027.
@@ -34,7 +40,7 @@ interface IPresaleData {
  *             the failure path, and only once — the success path never funds this
  *             contract.
  */
-contract RefundContract is AccessControl, ReentrancyGuard {
+contract RefundContract is IRefundContract, AccessControl, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     bytes32 public constant ADMIN_ROLE   = keccak256("ADMIN_ROLE");
@@ -44,7 +50,7 @@ contract RefundContract is AccessControl, ReentrancyGuard {
     IPresaleData    public immutable presale;
 
     uint256 public constant CLAIM_WINDOW = 180 days;
-    uint256 public refundStartTime;
+    uint48  public refundStartTime;
     bool    public refundEnabled;
 
     mapping(address => bool) public refundClaimed;
@@ -56,7 +62,6 @@ contract RefundContract is AccessControl, ReentrancyGuard {
     error ClaimWindowExpired();
     error AlreadyClaimed();
     error NoInvestment();
-    error BNBTransferFailed();
     error WindowStillOpen();
 
     event RefundEnabled(uint256 totalBNB, uint256 totalUSDT);
@@ -64,6 +69,10 @@ contract RefundContract is AccessControl, ReentrancyGuard {
     event RefundClaimed(address indexed investor, uint256 bnbAmount, uint256 usdtAmount);
     event UnclaimedFundsResolved(address indexed recipient, uint256 bnb, uint256 usdt);
 
+    /// @notice Sets the USDT token and the PresaleContract, and gives `admin` the admin roles.
+    /// @param _usdt    USDT token
+    /// @param _presale PresaleContract, source of the purchase records
+    /// @param admin    Initial holder of DEFAULT_ADMIN_ROLE and ADMIN_ROLE
     constructor(address _usdt, address _presale, address admin) {
         if (_usdt    == address(0)) revert ZeroAddress();
         if (_presale == address(0)) revert ZeroAddress();
@@ -77,14 +86,14 @@ contract RefundContract is AccessControl, ReentrancyGuard {
     }
 
     // ─── Called by PresaleContract on finalize (fail) ───────────────────────
-    function enableRefund() external payable onlyRole(PRESALE_ROLE) {
+    function enableRefund() external payable override onlyRole(PRESALE_ROLE) {
         if (refundEnabled) revert AlreadyEnabled();
         refundEnabled   = true;
-        refundStartTime = block.timestamp;
+        refundStartTime = SafeCast.toUint48(block.timestamp);
         emit RefundEnabled(address(this).balance, usdt.balanceOf(address(this)));
     }
 
-    function depositUSDT(uint256 amount) external onlyRole(PRESALE_ROLE) {
+    function depositUSDT(uint256 amount) external override onlyRole(PRESALE_ROLE) {
         emit USDTDeposited(amount);
     }
 
@@ -114,8 +123,7 @@ contract RefundContract is AccessControl, ReentrancyGuard {
         emit RefundClaimed(msg.sender, bnbRefund, usdtRefund);
 
         if (bnbRefund > 0) {
-            (bool ok,) = msg.sender.call{value: bnbRefund}("");
-            if (!ok) revert BNBTransferFailed();
+            Address.sendValue(payable(msg.sender), bnbRefund);
         }
         if (usdtRefund > 0) {
             usdt.safeTransfer(msg.sender, usdtRefund);
@@ -135,8 +143,7 @@ contract RefundContract is AccessControl, ReentrancyGuard {
         emit UnclaimedFundsResolved(recipient, bnbBal, usdtBal);
 
         if (bnbBal > 0) {
-            (bool ok,) = recipient.call{value: bnbBal}("");
-            if (!ok) revert BNBTransferFailed();
+            Address.sendValue(payable(recipient), bnbBal);
         }
         if (usdtBal > 0) {
             usdt.safeTransfer(recipient, usdtBal);

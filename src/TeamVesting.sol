@@ -6,7 +6,9 @@ import "@openzeppelin/contracts/access/Ownable2Step.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/utils/math/Math.sol";
 
+/// @author Elementi Studios Labs GmbH
 /// @notice Minimal view into the investor VestingContract to read the shared TGE.
 interface IVestingTGE {
     function tgeTimestamp() external view returns (uint256);
@@ -14,6 +16,7 @@ interface IVestingTGE {
 
 /**
  * @title TeamVesting
+ * @author Elementi Studios Labs GmbH
  * @notice Team allocation vesting — 12-month cliff + 24-month linear, anchored
  *         to the same TGE as the investor VestingContract, with every withdrawal
  *         authorised by the owner Safe.
@@ -75,9 +78,12 @@ contract TeamVesting is Ownable2Step, ReentrancyGuard {
     error NothingToRelease();
 
     // ─── Events ─────────────────────────────────────────────────────────────
+    event TokenSet(address indexed gcore);
     event VestingContractSet(address indexed vestingContract);
     event TokensReleased(address indexed recipient, uint256 amount);
 
+    /// @notice Sets the owner.
+    /// @param _owner Initial owner (handed over to the project Safe after deploy)
     constructor(address _owner) Ownable(_owner) {}
 
     function setToken(address _gcore) external onlyOwner {
@@ -85,6 +91,7 @@ contract TeamVesting is Ownable2Step, ReentrancyGuard {
         if (_gcore == address(0))  revert ZeroAddress();
         gcore    = IERC20(_gcore);
         tokenSet = true;
+        emit TokenSet(_gcore);
     }
 
     /// @notice Link the investor VestingContract (one-time). The team TGE is then
@@ -109,7 +116,7 @@ contract TeamVesting is Ownable2Step, ReentrancyGuard {
     /// @notice Pays out the currently claimable (vested − released) amount. Can be
     ///         called repeatedly — each call withdraws only the slice that has
     ///         vested since the previous one.
-    function release(address recipient) external onlyOwner nonReentrant {
+    function release(address recipient) external nonReentrant onlyOwner {
         if (recipient == address(0)) revert ZeroAddress();
 
         uint256 amount = claimable();
@@ -138,7 +145,7 @@ contract TeamVesting is Ownable2Step, ReentrancyGuard {
         if (elapsed >= VESTING_DURATION) return TOTAL_ALLOCATION;
 
         uint256 linearPortion = TOTAL_ALLOCATION - cliffUnlock;
-        uint256 linearVested  = (linearPortion * elapsed) / VESTING_DURATION;
+        uint256 linearVested  = Math.mulDiv(linearPortion, elapsed, VESTING_DURATION);
         return cliffUnlock + linearVested;
     }
 
