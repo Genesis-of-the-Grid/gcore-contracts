@@ -11,6 +11,7 @@ import "./IRefundContract.sol";
 
 /// @author Elementi Studios Labs GmbH
 /// @notice Purchase records read from PresaleContract.
+/// @dev Implemented by PresaleContract; the struct mirrors PresaleContract.InvestorData.
 interface IPresaleData {
     struct InvestorData {
         uint256 gcoreAllocated;
@@ -19,8 +20,14 @@ interface IPresaleData {
         uint256 totalUSDPaid;
         bool    whitelisted;
     }
+    /// @notice Purchase record of `investor`.
+    /// @dev Used by claimRefund() to determine the refund amounts.
     function getInvestorData(address investor) external view returns (InvestorData memory);
+    /// @notice Address at position `index` of the investor list.
+    /// @dev Part of the PresaleContract view surface.
     function investorList(uint256 index) external view returns (address);
+    /// @notice Number of whitelisted or buying wallets.
+    /// @dev Part of the PresaleContract view surface.
     function investorCount() external view returns (uint256);
 }
 
@@ -39,21 +46,32 @@ interface IPresaleData {
  *  INVARIANT: enableRefund() is only reachable via PresaleContract.finalize() on
  *             the failure path, and only once — the success path never funds this
  *             contract.
+ *
+ * @dev Pull pattern: each investor claims their own refund, so a reverting
+ *      receiver only affects itself. receive() accepts BNB sent directly.
  */
 contract RefundContract is IRefundContract, AccessControl, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
+    /// @notice Role that may resolve unclaimed funds after the claim window.
     bytes32 public constant ADMIN_ROLE   = keccak256("ADMIN_ROLE");
+    /// @notice Role of the PresaleContract (enableRefund, depositUSDT).
     bytes32 public constant PRESALE_ROLE = keccak256("PRESALE_ROLE");
 
+    /// @notice USDT token refunded by this contract.
     IERC20          public immutable usdt;
+    /// @notice PresaleContract, source of the purchase records.
     IPresaleData    public immutable presale;
 
+    /// @notice Length of the refund window after enableRefund().
     uint256 public constant CLAIM_WINDOW = 180 days;
+    /// @notice Start of the refund window; 0 until enabled.
     uint48  public refundStartTime;
+    /// @notice True once the PresaleContract has opened the refunds.
     bool    public refundEnabled;
 
-    mapping(address => bool) public refundClaimed;
+    /// @notice True once `investor` has claimed their refund.
+    mapping(address investor => bool claimed) public refundClaimed;
 
     // ─── Custom errors ──────────────────────────────────────────────────────
     error ZeroAddress();
@@ -64,7 +82,7 @@ contract RefundContract is IRefundContract, AccessControl, ReentrancyGuard {
     error NoInvestment();
     error WindowStillOpen();
 
-    event RefundEnabled(uint256 totalBNB, uint256 totalUSDT);
+    event RefundEnabled(uint256 indexed totalBNB, uint256 totalUSDT);
     event USDTDeposited(uint256 amount);
     event RefundClaimed(address indexed investor, uint256 bnbAmount, uint256 usdtAmount);
     event UnclaimedFundsResolved(address indexed recipient, uint256 bnb, uint256 usdt);
@@ -86,6 +104,9 @@ contract RefundContract is IRefundContract, AccessControl, ReentrancyGuard {
     }
 
     // ─── Called by PresaleContract on finalize (fail) ───────────────────────
+    /// @inheritdoc IRefundContract
+    /// @notice Opens the refund window and takes over the raised BNB.
+    /// @dev PRESALE_ROLE only, one-time. The window starts now.
     function enableRefund() external payable override onlyRole(PRESALE_ROLE) {
         if (refundEnabled) revert AlreadyEnabled();
         refundEnabled   = true;
@@ -93,11 +114,17 @@ contract RefundContract is IRefundContract, AccessControl, ReentrancyGuard {
         emit RefundEnabled(address(this).balance, usdt.balanceOf(address(this)));
     }
 
+    /// @inheritdoc IRefundContract
+    /// @notice Reports the USDT that was transferred for refunds.
+    /// @dev PRESALE_ROLE only. Only emits an event; the USDT is transferred beforehand.
     function depositUSDT(uint256 amount) external override onlyRole(PRESALE_ROLE) {
         emit USDTDeposited(amount);
     }
 
     // ─── Investor: claim refund ─────────────────────────────────────────────
+    /// @notice Refunds the caller's BNB and USDT payments in full.
+    /// @dev Pull pattern, one claim per wallet within the claim window. The claim is
+    ///      recorded before the transfers (CEI); amounts are capped to the balance.
     function claimRefund() external nonReentrant {
         if (!refundEnabled)                                         revert RefundNotActive();
         if (block.timestamp > refundStartTime + CLAIM_WINDOW)       revert ClaimWindowExpired();
@@ -112,19 +139,23 @@ contract RefundContract is IRefundContract, AccessControl, ReentrancyGuard {
         uint256 usdtRefund = data.usdtPaid;
 
         // Cap to available balance (safety)
+        /// @dev Never pay out more BNB than the contract holds.
         if (bnbRefund > address(this).balance) {
             bnbRefund = address(this).balance;
         }
         uint256 usdtBal = usdt.balanceOf(address(this));
+        /// @dev Never pay out more USDT than the contract holds.
         if (usdtRefund > usdtBal) {
             usdtRefund = usdtBal;
         }
 
         emit RefundClaimed(msg.sender, bnbRefund, usdtRefund);
 
+        /// @dev Transfers only non-zero amounts.
         if (bnbRefund > 0) {
             Address.sendValue(payable(msg.sender), bnbRefund);
         }
+        /// @dev Transfers only non-zero amounts.
         if (usdtRefund > 0) {
             usdt.safeTransfer(msg.sender, usdtRefund);
         }
@@ -132,6 +163,8 @@ contract RefundContract is IRefundContract, AccessControl, ReentrancyGuard {
 
     // ─── Admin: resolve unclaimed funds after 180-day window ────────────────
     // Disposition per legal guidance.
+    /// @notice Sends all remaining BNB and USDT to `recipient` after the claim window.
+    /// @dev ADMIN_ROLE only, only after the 180-day window has closed.
     function resolveUnclaimed(address recipient) external onlyRole(ADMIN_ROLE) {
         if (!refundEnabled)                                          revert RefundNotActive();
         if (block.timestamp <= refundStartTime + CLAIM_WINDOW)       revert WindowStillOpen();
@@ -142,18 +175,24 @@ contract RefundContract is IRefundContract, AccessControl, ReentrancyGuard {
 
         emit UnclaimedFundsResolved(recipient, bnbBal, usdtBal);
 
+        /// @dev Transfers only non-zero amounts.
         if (bnbBal > 0) {
             Address.sendValue(payable(recipient), bnbBal);
         }
+        /// @dev Transfers only non-zero amounts.
         if (usdtBal > 0) {
             usdt.safeTransfer(recipient, usdtBal);
         }
     }
 
+    /// @notice End of the refund window; 0 while refunds are not enabled.
+    /// @dev refundStartTime + CLAIM_WINDOW.
     function claimWindowExpiry() external view returns (uint256) {
         if (!refundEnabled) return 0;
         return refundStartTime + CLAIM_WINDOW;
     }
 
+    /// @notice Accepts BNB sent directly to this contract.
+    /// @dev The refund BNB normally arrives through enableRefund().
     receive() external payable {}
 }

@@ -34,12 +34,16 @@ import "./IOpsWalletRelease.sol";
 contract OpsWalletRelease is IOpsWalletRelease, Ownable2Step, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
+    /// @notice USDT token held and released by this contract.
     IERC20 public immutable usdt;
 
+    /// @notice The PresaleContract allowed to call enableRelease(); zero until linked.
     address public presaleContract;
 
     // ─── State ──────────────────────────────────────────────────────────────
+    /// @notice True once the PresaleContract has confirmed the softcap.
     bool    public releaseEnabled;
+    /// @notice True after the one release; no further payout is possible.
     bool    public fundsReleased;
 
     // ─── Custom errors ──────────────────────────────────────────────────────
@@ -57,6 +61,7 @@ contract OpsWalletRelease is IOpsWalletRelease, Ownable2Step, ReentrancyGuard {
     event FundsReleased(address indexed recipient, uint256 amount);
     event PresaleContractSet(address indexed presale);
 
+    /// @notice Restricts a function to the linked PresaleContract.
     /// @dev Only the linked PresaleContract may call.
     modifier onlyPresale() {
         if (msg.sender != presaleContract) revert NotPresale();
@@ -72,6 +77,8 @@ contract OpsWalletRelease is IOpsWalletRelease, Ownable2Step, ReentrancyGuard {
     }
 
     // ─── Setup (one-time, after deploy) ─────────────────────────────────────
+    /// @notice Links the PresaleContract (one-time).
+    /// @dev Owner only; reverts if already set or if `_presale` is zero.
     function setPresaleContract(address _presale) external onlyOwner {
         if (presaleContract != address(0)) revert AlreadySet();
         if (_presale == address(0))        revert ZeroAddress();
@@ -80,6 +87,9 @@ contract OpsWalletRelease is IOpsWalletRelease, Ownable2Step, ReentrancyGuard {
     }
 
     // ─── Called by PresaleContract on Softcap success ───────────────────────
+    /// @inheritdoc IOpsWalletRelease
+    /// @notice Unlocks the one-time operational release after softcap.
+    /// @dev Called by PresaleContract when the softcap release is triggered; one-time.
     function enableRelease() external override onlyPresale {
         if (releaseEnabled) revert AlreadyEnabled();
         releaseEnabled = true;
@@ -89,6 +99,7 @@ contract OpsWalletRelease is IOpsWalletRelease, Ownable2Step, ReentrancyGuard {
     // ─── Release (one-time, Safe-authorised) ────────────────────────────────
     /// @notice Pays out the operational budget once. After this call no further
     ///         release is possible — any remaining balance stays locked, by design.
+    /// @dev Owner (Safe) only. State is updated before the transfer (CEI).
     function release(address recipient, uint256 usdtAmount)
         external nonReentrant onlyOwner
     {
@@ -106,6 +117,8 @@ contract OpsWalletRelease is IOpsWalletRelease, Ownable2Step, ReentrancyGuard {
         usdt.safeTransfer(recipient, usdtAmount);
     }
 
+    /// @notice USDT currently held by this contract.
+    /// @dev Convenience view for dashboards.
     function usdtBalance() external view returns (uint256) {
         return usdt.balanceOf(address(this));
     }
