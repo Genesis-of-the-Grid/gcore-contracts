@@ -30,6 +30,7 @@ reviews and independent audit
 | [`OpsWalletRelease.sol`](src/OpsWalletRelease.sol) | One-time, purpose-restricted USD 550,000 operational release after softcap, authorised by the project Safe. |
 | [`TeamVesting.sol`](src/TeamVesting.sol) | The 52,000,000 GCORE team allocation: 12-month cliff, then 24-month linear, every withdrawal authorised by the project Safe. |
 | [`LiquidityLock.sol`](src/LiquidityLock.sol) | Holds the DEX liquidity (4 % of the minted supply, fixed at finalization), adds it to PancakeSwap V2 and locks the resulting LP tokens for 24 months. |
+| `src/I*.sol` | Interfaces through which `PresaleContract` calls the other contracts. Each contract inherits its interface. |
 | [`earlybird/SeedContract.sol`](earlybird/SeedContract.sol) | Standalone Early Bird (Phase 0) sale, ahead of the presale. Records USDT-paid allocations on-chain; those allocations are later imported into `VestingContract`. |
 
 ---
