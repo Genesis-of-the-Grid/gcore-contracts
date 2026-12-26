@@ -16,7 +16,7 @@ import "./IGCOREToken.sol";
  *         Fixed allocations are minted at deployment to respective contracts.
  *
  * Deployment order:
- *   1. Deploy LiquidityLock and TeamVesting first (the community wallet is the project Safe)
+ *   1. Deploy LiquidityLock and TeamVesting first (the ecosystem reserve wallet is the project Safe)
  *   2. Deploy GCOREToken (mints fixed allocations in constructor)
  *   3. Call setPresaleContract(presaleAddress) — one-time, grants MINTER_ROLE
  *
@@ -39,11 +39,11 @@ contract GCOREToken is IGCOREToken, ERC20, ERC20Burnable, ERC20Permit, AccessCon
     uint256 public constant LIQUIDITY_ALLOCATION =  28_000_000 * 1e18; // 4.00%
     /// @notice GCORE minted to TeamVesting at deployment.
     uint256 public constant TEAM_ALLOCATION      =  52_000_000 * 1e18; // 7.43%
-    /// @notice GCORE minted to the community wallet at deployment.
-    uint256 public constant COMMUNITY_ALLOCATION =  10_000_000 * 1e18; // 1.43%
+    /// @notice GCORE minted to the ecosystem reserve wallet at deployment.
+    uint256 public constant ECOSYSTEM_ALLOCATION =  10_000_000 * 1e18; // 1.43%
     // Remaining 610_000_000 (87.14%) = Mint-as-Sold via PresaleContract
     uint256 private constant _INITIAL_MINT =
-        LIQUIDITY_ALLOCATION + TEAM_ALLOCATION + COMMUNITY_ALLOCATION; // 90_000_000
+        LIQUIDITY_ALLOCATION + TEAM_ALLOCATION + ECOSYSTEM_ALLOCATION; // 90_000_000
 
     // ─── Presale contract link (set once) ───────────────────────────────────
     /// @notice The PresaleContract that holds MINTER_ROLE; zero until linked.
@@ -61,12 +61,12 @@ contract GCOREToken is IGCOREToken, ERC20, ERC20Burnable, ERC20Permit, AccessCon
     /// @notice Mints the fixed allocations (90M GCORE) and gives `admin` the admin roles.
     /// @param liquidityLock   LiquidityLock contract, receives 28M
     /// @param teamVesting     TeamVesting contract, receives 52M
-    /// @param communityWallet Community wallet, receives 10M
+    /// @param ecosystemWallet Ecosystem reserve wallet, receives 10M
     /// @param admin           Initial holder of DEFAULT_ADMIN_ROLE and ADMIN_ROLE
     constructor(
         address liquidityLock,
         address teamVesting,
-        address communityWallet,
+        address ecosystemWallet,
         address admin
     ) ERC20("Genesis Core Token", "GCORE") ERC20Permit("Genesis Core Token") {
         if (admin == address(0)) revert ZeroAddress();
@@ -76,7 +76,7 @@ contract GCOREToken is IGCOREToken, ERC20, ERC20Burnable, ERC20Permit, AccessCon
 
         _mintAlloc(liquidityLock,   LIQUIDITY_ALLOCATION);
         _mintAlloc(teamVesting,     TEAM_ALLOCATION);
-        _mintAlloc(communityWallet, COMMUNITY_ALLOCATION);
+        _mintAlloc(ecosystemWallet, ECOSYSTEM_ALLOCATION);
 
         assert(totalSupply() == _INITIAL_MINT);
     }
