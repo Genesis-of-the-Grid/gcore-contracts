@@ -211,8 +211,7 @@ contract LiquidityLock is ILiquidityLock, AccessControl, ReentrancyGuard {
     // ─── Add liquidity to PancakeSwap ───────────────────────────────────────
     /// @notice Admin calls this to add liquidity and lock LP tokens.
     ///         Planned about 1 week after finalize() (not enforced on-chain).
-    ///         Amounts are fixed by configureLiquidity(); the USDT balance must
-    ///         cover usdtForLiquidity (see usdtShortfall()).
+    ///         Amounts are fixed by configureLiquidity(); the USDT arrives with it.
     ///         Deposits directly into the pair (no router), see the contract notes.
     /// @dev ADMIN_ROLE only, one-time. The lock starts with this call.
     /// @param slippageBps  Only used if the pair already has LP holders: maximum
@@ -296,13 +295,6 @@ contract LiquidityLock is ILiquidityLock, AccessControl, ReentrancyGuard {
     function remainingLockTime() external view returns (uint256) {
         if (!liquidityAdded || block.timestamp >= lockEndTime) return 0;
         return lockEndTime - block.timestamp;
-    }
-
-    /// @notice USDT still missing for the configured pool (e.g. presale paid mostly in BNB).
-    /// @dev 0 once the balance covers usdtForLiquidity.
-    function usdtShortfall() external view returns (uint256) {
-        uint256 bal = usdt.balanceOf(address(this));
-        return bal >= usdtForLiquidity ? 0 : usdtForLiquidity - bal;
     }
 
     /// @notice GCORE currently held by this contract.
